@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Radar – preview</title>
+<style>
+  /* Same label font file the Python renderer uses. */
+  @font-face { font-family: "RadarMono"; src: url("fonts/DejaVuSansMono-Bold.ttf"); font-weight: 700; }
+  body { margin: 0; background: #151515; color: #ccc; font: 14px system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+  canvas { width: 480px; height: 480px; background: #000; }
+  .controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .val { display: inline-block; width: 4.5em; font-variant-numeric: tabular-nums; }
+  #debug { font-family: ui-monospace, Menlo, monospace; white-space: pre; color: #9c9; min-height: 1.5em; }
+</style>
+<!-- The shared model of the radar (also read by render_radar.py). -->
+<script src="radar_spec.js"></script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div class="controls">
+  <button id="play">Pause</button>
+  <input type="range" id="scrub" min="0" step="0.005" value="0" style="width:300px">
+  <span class="val" id="tlabel">0.00 s</span>
+  <label>Preview <select id="size"><option>480</option><option>720</option><option>1080</option></select></label>
+  <label><input type="checkbox" id="dbg"> Debug</label>
+</div>
+<div id="debug"></div>
+
+<script>
+"use strict";
+/* Browser renderer for the radar described in radar_spec.js. render_radar.py mirrors it section by section.
+   World units: 1000 x 1000 centred on (0,0); bearings clockwise from north. */
+const DEG = Math.PI / 180;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const rgba = (c, a) => `rgba(${c.map(Math.round).join(",")},${clamp(a)})`;
+const mod = (a, n) => ((a % n) + n) % n;
+/* Bearing + range (fraction of the scope radius) -> screen position. */
+const polar = (brg, rng) => [Math.sin(brg * DEG) * rng * SPEC.scope.radius, -Math.cos(brg * DEG) * rng * SPEC.scope.radius];
+
+/* =====================================================================
+   TIMELINE – everything is a function of the beam's bearing, and the beam turns once per loop,
+   so every effect repeats exactly and the loop is seamless by construction.
+   ===================================================================== */
+function beamAt(t) { return mod(SPEC.startBearing + 360 * t / SPEC.period, 360); }
+/* Degrees the beam has travelled since it last passed `brg` (0 = passing it now). */
+function sincePass(beam, brg) { return mod(beam - brg, 360); }
+/* Phosphor brightness of an echo the beam passed `d` degrees ago: flares, then fades towards a floor. */
+function echoLevel(d) { const P = SPEC.phosphor; return P.floor + (1 - P.floor) * Math.exp(-d / P.decayDeg); }
+
+/* =====================================================================
+   STATIC SCOPE – the disc, grid and bearing labels never change, so they are drawn once.
+   ===================================================================== */
+function drawScope(g) {
+  const S = SPEC.scope, C = SPEC.colors, R = S.radius, L = SPEC.labels;
+  g.fillStyle = rgba(C.disc, 1); g.beginPath(); g.arc(0, 0, R, 0, 2 * Math.PI); g.fill();
+  g.lineCap = "butt";
+  // minor rings and spokes (dim)
+  g.strokeStyle = rgba(C.phosphor, S.minorAlpha); g.lineWidth = S.minorWidth;
+  for (let i = 1; i <= S.rings; i++)
+    for (let j = 1; j < S.minorRings; j++) { g.beginPath(); g.arc(0, 0, R * (i - 1 + j / S.minorRings) / S.rings, 0, 2 * Math.PI); g.stroke(); }
+  for (let b = 0; b < 360; b += S.minorSpokeDeg) {
+    if (b % (360 / S.spokes) === 0) continue;
+    const [x0, y0] = polar(b, 1 / S.rings), [x1, y1] = polar(b, 1);
+    g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
+  }
+  // range rings and major spokes (bright)
+  g.strokeStyle = rgba(C.phosphor, S.ringAlpha); g.lineWidth = S.ringWidth;
+  for (let i = 1; i < S.rings; i++) { g.beginPath(); g.arc(0, 0, R * i / S.rings, 0, 2 * Math.PI); g.stroke(); }
+  for (let k = 0; k < S.spokes; k++) {
+    const [x1, y1] = polar(k * 360 / S.spokes, 1);
+    g.beginPath(); g.moveTo(0, 0); g.lineTo(x1, y1); g.stroke();
+  }
+  g.lineWidth = S.outerWidth; g.beginPath(); g.arc(0, 0, R, 0, 2 * Math.PI); g.stroke();
+  // bearing labels, rotated to read round the rim
+  g.font = `bold ${L.size}px RadarMono, "DejaVu Sans Mono", Menlo, Consolas, monospace`;
+  g.textAlign = "center"; g.textBaseline = "middle";
+  for (let b = 0; b < 360; b += L.everyDeg) {
+    const [x, y] = polar(b, L.radius / R);
+    g.save(); g.translate(x, y); g.rotate((b > 90 && b < 270 ? b + 180 : b) * DEG);   // lower half flipped to read upright
+    g.fillStyle = rgba(C.phosphor, b % 90 === 0 ? L.cardinalAlpha : L.alpha);
+    g.fillText(String(b).padStart(3, "0"), 0, 0);
+    g.restore();
+  }
+}
+
+/* =====================================================================
+   PER FRAME – sweep trail, beam, echoes, contact. Drawn on their own layer so they can glow.
+   ===================================================================== */
+function drawFx(g, t) {
+  const C = SPEC.colors, R = SPEC.scope.radius, W = SPEC.sweep, beam = beamAt(t);
+  g.globalCompositeOperation = "lighter";
+  // Phosphor trail: thin slices behind the beam, fading with angle.
+  const n = 112;
+  for (let i = 0; i < n; i++) {
+    const a0 = i / n, a1 = (i + 1) / n, f = Math.pow(1 - (a0 + a1) / 2, W.trailPower);
+    const b0 = beam - a1 * W.trailDeg, b1 = beam - a0 * W.trailDeg + 0.15;
+    g.fillStyle = rgba(C.phosphor, W.trailAlpha * f);
+    g.beginPath(); g.moveTo(0, 0); g.arc(0, 0, R, (b0 - 90) * DEG, (b1 - 90) * DEG); g.closePath(); g.fill();
+  }
+  // Echoes: brightness depends on how long ago the beam passed them.
+  for (const [brg, rng] of SPEC.blips) {
+    const lv = echoLevel(sincePass(beam, brg)), [x, y] = polar(brg, rng);
+    g.fillStyle = rgba(lv > 0.8 ? C.hot : C.phosphor, lv);
+    g.beginPath(); g.arc(x, y, SPEC.blipRadius, 0, 2 * Math.PI); g.fill();
+  }
+  drawContact(g, t, beam);
+  // The beam itself: a bright line with a hot core.
+  const [bx, by] = polar(beam, 1);
+  g.lineCap = "round";
+  g.strokeStyle = rgba(C.phosphor, 1); g.lineWidth = W.beamWidth;
+  g.beginPath(); g.moveTo(0, 0); g.lineTo(bx, by); g.stroke();
+  g.strokeStyle = rgba(C.hot, 0.9); g.lineWidth = W.beamWidth * 0.4;
+  g.beginPath(); g.moveTo(0, 0); g.lineTo(bx, by); g.stroke();
+  g.globalCompositeOperation = "source-over";
+}
+
+/* The contact: the Vusi Dot logo painted in phosphor, a ring round it, and ping rings that expand
+   from it each time the beam crosses. */
+function drawContact(g, t, beam) {
+  const K = SPEC.contact, C = SPEC.colors, Lg = SPEC.logo;
+  const d = sincePass(beam, K.bearing), lv = echoLevel(d), [x, y] = polar(K.bearing, K.range);
+  const col = lv > 0.8 ? C.hot : C.phosphor;
+  g.save(); g.translate(x, y);
+  g.strokeStyle = rgba(C.phosphor, lv * 0.9); g.lineWidth = 3;
+  g.beginPath(); g.arc(0, 0, K.ringR, 0, 2 * Math.PI); g.stroke();
+  const since = d / 360 * SPEC.period;                       // seconds since the beam crossed the contact
+  for (let k = 0; k < K.pingCount; k++) {
+    const s = since - k * K.pingGap;
+    if (s <= 0 || s >= K.pingLife) continue;
+    g.strokeStyle = rgba(C.phosphor, 0.8 * (1 - s / K.pingLife)); g.lineWidth = 3 * (1 - 0.5 * s / K.pingLife);
+    g.beginPath(); g.arc(0, 0, K.ringR + K.pingSpeed * s, 0, 2 * Math.PI); g.stroke();
+  }
+  g.scale(K.logoScale, K.logoScale);
+  g.lineCap = "round"; g.strokeStyle = rgba(col, lv);
+  g.lineWidth = Lg.bar.width;
+  g.beginPath(); g.moveTo(Lg.bar.x1, Lg.bar.y1); g.lineTo(Lg.bar.x2, Lg.bar.y2); g.stroke();
+  g.lineWidth = Lg.ring.width;
+  g.beginPath(); g.arc(Lg.ring.cx, Lg.ring.cy, Lg.ring.r, 0, 2 * Math.PI); g.stroke();
+  g.restore();
+}
+
+/* ---------------- compositing ---------------- */
+const canvas = document.getElementById("stage"), ctx = canvas.getContext("2d");
+const scopeC = document.createElement("canvas"), fxC = document.createElement("canvas");
+let N = 0;
+function resize(px) {
+  N = Math.round(px * (window.devicePixelRatio || 1));
+  for (const c of [canvas, scopeC, fxC]) c.width = c.height = N;
+  canvas.style.width = canvas.style.height = px + "px";
+  const g = scopeC.getContext("2d");
+  g.setTransform(N / 1000, 0, 0, N / 1000, N / 2, N / 2);
+  drawScope(g);
+}
+function render(t) {
+  const fx = fxC.getContext("2d"), G = SPEC.glow;
+  fx.setTransform(1, 0, 0, 1, 0, 0); fx.clearRect(0, 0, N, N);
+  fx.setTransform(N / 1000, 0, 0, N / 1000, N / 2, N / 2);
+  drawFx(fx, t);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.filter = "none";
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = rgba(SPEC.colors.background, 1); ctx.fillRect(0, 0, N, N);
+  ctx.drawImage(scopeC, 0, 0);
+  ctx.globalCompositeOperation = "lighter";            // phosphor glow: blurred copies + sharp layer
+  ctx.globalAlpha = G.amount;
+  ctx.filter = `blur(${G.blurFar * N / 1000}px)`;  ctx.drawImage(fxC, 0, 0);
+  ctx.filter = `blur(${G.blurNear * N / 1000}px)`; ctx.drawImage(fxC, 0, 0);
+  ctx.globalAlpha = 1; ctx.filter = "none"; ctx.drawImage(fxC, 0, 0);
+  ctx.globalCompositeOperation = "source-over";
+}
+
+/* ---------------- playback / UI ---------------- */
+const $ = id => document.getElementById(id);
+let playing = true, t = 0, last = performance.now();
+$("scrub").max = SPEC.period;
+resize(480);
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (playing) t = (t + dt) % SPEC.period;
+  render(t);
+  $("scrub").value = t; $("tlabel").textContent = t.toFixed(2) + " s";
+  const beam = beamAt(t), d = sincePass(beam, SPEC.contact.bearing);
+  $("debug").textContent = $("dbg").checked
+    ? `beam ${beam.toFixed(1)}°   contact passed ${d.toFixed(1)}° ago   echo level ${echoLevel(d).toFixed(2)}` : "";
+  requestAnimationFrame(tick);
+}
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; };
+$("scrub").oninput = e => { t = +e.target.value; playing = false; $("play").textContent = "Play"; };
+$("size").onchange = e => resize(+e.target.value);
+document.fonts.load(`bold ${SPEC.labels.size}px RadarMono`).catch(() => {}).finally(() => { resize(480); requestAnimationFrame(tick); });
+</script>
+</body>
+</html>
