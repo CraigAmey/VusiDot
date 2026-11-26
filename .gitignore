@@ -1,0 +1,8 @@
+# Rendered output stays out of the repo (videos are published on the Vusi forums)
+*.mp4
+*.mov
+*.gif
+*_t[0-9]*.png
+__pycache__/
+*.pyc
+.DS_Store

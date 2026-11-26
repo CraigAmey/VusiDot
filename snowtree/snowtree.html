@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Snowflake tree – proof of concept</title>
+<style>
+  body { margin: 0; background: #151515; color: #ccc; font: 14px system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+  canvas { width: 480px; height: 480px; background: #000; }
+  .controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .controls input[type=range] { width: 160px; vertical-align: middle; }
+  .val { display: inline-block; width: 3.6em; font-variant-numeric: tabular-nums; }
+  #debug { font-family: ui-monospace, Menlo, monospace; white-space: pre; color: #9c9; min-height: 3em; }
+</style>
+<!-- The shared model of the tree and its animation (also read by render_snowtree.py). -->
+<script src="snowtree_spec.js"></script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div class="controls">
+  <button id="play">Pause</button>
+  <input type="range" id="scrub" min="0" step="0.005" value="0" style="width:300px">
+  <span class="val" id="tlabel">0.00 s</span>
+  <label>View angle <input type="range" id="elev" min="-10" max="40" step="1" value="8"> <span class="val" id="elevV"></span>°</label>
+  <label>Preview <select id="size"><option>480</option><option>720</option><option>1080</option></select></label>
+  <label><input type="checkbox" id="dbg"> Debug</label>
+</div>
+<div id="debug"></div>
+
+<script>
+"use strict";
+/* The model of the tree and its animation lives in snowtree_spec.js (shared with render_snowtree.py). */
+
+/* ---------------- vector helpers ---------------- */
+const DEG = Math.PI / 180;
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const scale = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const norm = a => { const l = Math.hypot(...a); return scale(a, 1 / l); };
+
+/* =====================================================================
+   GEOMETRY – built once. Every piece lies in one half-plane, so it
+   remembers that half-plane's azimuth (used for facing/glint shading).
+   ===================================================================== */
+function buildTree() {
+  const T = SPEC.tree, segs = [], tips = [];
+  const UP = [0, 1, 0];
+  const nHalf = T.planes * 2;
+  // trunk
+  segs.push({ a: [0, T.trunkBottom, 0], b: [0, T.trunkTop, 0], k: "trunk", az: null });
+  tips.push(spear([0, T.trunkTop, 0], UP, [1, 0, 0], 26, null));
+
+  for (let k = 0; k < nHalf; k++) {
+    const az = k * 180 / T.planes;
+    const out = [Math.cos(az * DEG), 0, Math.sin(az * DEG)];
+    // In-plane direction at angle `ang` (degrees) measured from straight up towards `out`.
+    const dir = ang => add(scale(UP, Math.cos(ang * DEG)), scale(out, Math.sin(ang * DEG)));
+    // Branch angle eases from level (bottom) to upswept (top); length is set so the tips trace a cone.
+    const frac = y => (y - T.firstBranchY) / (T.lastBranchY - T.firstBranchY);
+    const angleAt = y => T.angleBottomDeg + (T.angleTopDeg - T.angleBottomDeg) * frac(y);
+    const lengthAt = y => T.maxReach * (T.trunkTop - y) / (T.trunkTop - T.firstBranchY) / Math.sin(angleAt(y) * DEG);
+
+    const step = (T.lastBranchY - T.firstBranchY) / (T.levels - 1);
+    for (let i = 0; i < T.levels; i++) {
+      const y = T.firstBranchY + i * step;
+      branch([0, y, 0], angleAt(y), lengthAt(y));
+      if (i < T.levels - 1) { const ym = y + step / 2; branch([0, ym, 0], angleAt(ym), lengthAt(ym) * T.minorRatio); }
+    }
+
+    // A branch is a spine with barbs angled towards its tip; long barbs carry twigs.
+    function branch(base, ang, L) {
+      const d = dir(ang), end = add(base, scale(d, L));
+      segs.push({ a: base, b: end, k: "branch", az });
+      tips.push(spear(end, d, dir(ang + 90), Math.max(T.tip.minLength, L * T.tip.lengthFrac), az));
+      const B = T.barbs, n = Math.max(1, Math.round(B.count * Math.sqrt(L / T.maxReach)));
+      for (let j = 0; j < n; j++) {
+        const s = B.start + (B.end - B.start) * (n === 1 ? 0.5 : j / (n - 1));
+        const p = add(base, scale(d, L * s));
+        const l = B.lengthFrac * L * (1 - 0.75 * (s - B.start) / (B.end - B.start));
+        for (const side of [-1, 1]) {
+          const bd = dir(ang + side * B.angleDeg), be = add(p, scale(bd, l));
+          segs.push({ a: p, b: be, k: "barb", az });
+          if (l > T.twigs.minBarb) {
+            const W = T.twigs;
+            for (let m = 1; m <= W.count; m++) {
+              const q = add(p, scale(bd, l * m / (W.count + 1)));
+              const tl = W.lengthFrac * l * (1 - m / (W.count + 1));
+              for (const s2 of [-1, 1])
+                segs.push({ a: q, b: add(q, scale(dir(ang + side * B.angleDeg + s2 * W.angleDeg), tl)), k: "twig", az });
+            }
+          }
+        }
+      }
+    }
+  }
+  // Ornaments: every branch-tip crystal gets one of the accent colours, mixed at random round the tree.
+  const pick = rng(SPEC.accents.ornamentSeed);
+  for (const tp of tips) tp.ci = tp.az === null ? -1 : Math.floor(pick() * SPEC.accents.colors.length);
+  return { segs, tips };
+}
+/* A faceted spear-head crystal at a branch end (a rhombus in the branch's plane). */
+function spear(end, d, perp, len, az) {
+  const w = len * SPEC.tree.tip.widthFrac;
+  const mid = add(end, scale(d, len * 0.35));
+  return { az, pts: [add(end, scale(d, -len * 0.15)), add(mid, scale(perp, w)), add(end, scale(d, len)), add(mid, scale(perp, -w))] };
+}
+
+/* =====================================================================
+   TIMELINE – spin speed and angle as functions of time.
+   The angle is the integral of the speed (pre-computed as a table), nudged
+   so one loop is a whole number of 60° steps -> the loop is seamless.
+   ===================================================================== */
+const M = SPEC.motion;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+/* Spin speed. `power` shapes the wind-up curve (it is solved below so the loop closes on whole turns). */
+function revPerSec(t, power = SPIN_POWER) {
+  if (t < M.spinUpStart) return M.idleRevPerSec;
+  if (t < M.burstAt) return M.idleRevPerSec + (M.peakRevPerSec - M.idleRevPerSec) * Math.pow((t - M.spinUpStart) / (M.burstAt - M.spinUpStart), power);
+  if (t < M.burstAt + M.dropTime) return M.peakRevPerSec + (M.idleRevPerSec - M.peakRevPerSec) * smooth((t - M.burstAt) / M.dropTime);
+  return M.idleRevPerSec;
+}
+const ANGLE_DT = 0.001;
+function integrateAngle(power) {            // angle table (radians): trapezoid integral of the speed
+  const n = Math.round(M.duration / ANGLE_DT), a = new Float64Array(n + 1);
+  for (let i = 1; i <= n; i++) a[i] = a[i - 1] + 2 * Math.PI * ANGLE_DT * 0.5 * (revPerSec((i - 1) * ANGLE_DT, power) + revPerSec(i * ANGLE_DT, power));
+  return a;
+}
+/* The coloured ornaments make the tree look different after anything but a whole turn, so for a seamless loop
+   the total rotation must be a whole number of turns. Idle and peak speeds stay exactly as specified; instead
+   the wind-up curve's power is solved (by bisection) to land on the nearest whole turn. Any tiny residue left
+   is spread evenly over the loop. */
+let SPIN_POWER = M.spinUpPower;
+const ANGLE = (() => {
+  const TURN = 2 * Math.PI, last = a => a[a.length - 1];
+  const target = Math.round(last(integrateAngle(M.spinUpPower)) / TURN) * TURN;
+  let lo = 0.3, hi = 8;                       // the total turns decrease as the power increases
+  if (last(integrateAngle(lo)) >= target && last(integrateAngle(hi)) <= target) {
+    for (let it = 0; it < 40; it++) { const mid = (lo + hi) / 2; if (last(integrateAngle(mid)) > target) lo = mid; else hi = mid; }
+    SPIN_POWER = (lo + hi) / 2;
+  }
+  const a = integrateAngle(SPIN_POWER), fix = target - last(a);
+  for (let i = 0; i < a.length; i++) a[i] += fix * i / (a.length - 1);
+  return a;
+})();
+function angleAt(t) {
+  const x = clamp(t / ANGLE_DT, 0, ANGLE.length - 1), i = Math.min(ANGLE.length - 2, Math.floor(x));
+  return ANGLE[i] + (ANGLE[i + 1] - ANGLE[i]) * (x - i);
+}
+
+/* Deterministic random numbers, so every render of the loop produces the same flurry. */
+function rng(seed) {
+  return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let r = Math.imul(seed ^ seed >>> 15, 1 | seed);
+                 r = r + Math.imul(r ^ r >>> 7, 61 | r) ^ r; return ((r ^ r >>> 14) >>> 0) / 4294967296; };
+}
+
+/* Each flake gets its launch state at the moment of the burst; flakeAt() then gives its position at any
+   later time in closed form (drag towards terminal velocity + sway), so frames are independent. */
+function buildFlakes(geo) {
+  const B = SPEC.burst, rand = rng(B.seed), rr = ([a, b]) => a + (b - a) * rand();
+  const th = angleAt(M.burstAt), c = Math.cos(th), s = Math.sin(th), w = 2 * Math.PI * M.peakRevPerSec;
+  const branchy = geo.segs.filter(sg => sg.k !== "trunk");
+  const flakes = [], tint = rng(B.seed + 1000);
+  for (let i = 0; i < B.count; i++) {
+    const sg = branchy[Math.floor(rand() * branchy.length)], f = rand();
+    const p = [sg.a[0] + (sg.b[0] - sg.a[0]) * f, sg.a[1] + (sg.b[1] - sg.a[1]) * f, sg.a[2] + (sg.b[2] - sg.a[2]) * f];
+    const x = p[0] * c + p[2] * s, z = -p[0] * s + p[2] * c;              // where that point is at the burst
+    const r = Math.hypot(x, z) || 1, fling = B.flingScale * rr(B.flingRandom), out = rr(B.outward);
+    flakes.push({
+      p0: [x, p[1], z],
+      v0: [w * z * fling + x / r * out, rr(B.upward), -w * x * fling + z / r * out],   // tangential + outward + up
+      drift: (() => { const a = rand() * 2 * Math.PI, sp = rr(B.driftSpeed);            // heading after the fling
+                      return [Math.cos(a) * sp, -rr(B.driftDown), Math.sin(a) * sp]; })(), sway: rr(B.sway), swayHz: rr(B.swayHz), swayPh: rand() * 6.283,
+      tumbleHz: rr(B.tumbleHz), tumblePh: rand() * 6.283, spinHz: rr(B.spinHz), rot0: rand() * 6.283,
+      size: B.sizeMin + (B.sizeMax - B.sizeMin) * Math.pow(rand(), 1.6), shape: Math.floor(rand() * FLAKE_SHAPES.length),
+      ci: tint() < SPEC.accents.flurryFraction ? Math.floor(tint() * SPEC.accents.colors.length) : -1,   // -1 = white
+    });
+  }
+  return flakes;
+}
+function flakeAt(fl, t) {
+  const B = SPEC.burst, u = t - M.burstAt;
+  if (u < 0) return null;
+  const k = B.drag, e = 1 - Math.exp(-k * u);
+  const vt = fl.drift;                                                    // velocity once the fling has died away
+  const pos = [0, 1, 2].map(i => fl.p0[i] + vt[i] * u + (fl.v0[i] - vt[i]) * e / k);
+  const sw = fl.sway * e;                                                 // sway grows in as the fling dies away
+  pos[0] += sw * Math.sin(2 * Math.PI * fl.swayHz * u + fl.swayPh);
+  pos[2] += sw * Math.cos(2 * Math.PI * fl.swayHz * 0.8 * u + fl.swayPh);
+  const fade = clamp((M.duration - t) / B.fadeOut) * clamp(u / 0.05);
+  return { pos, tumble: 2 * Math.PI * fl.tumbleHz * u + fl.tumblePh, rot: fl.rot0 + 2 * Math.PI * fl.spinHz * u, fade };
+}
+
+/* A few snowflake designs, as arm descriptions: [position along arm, barb length] pairs (fractions of radius). */
+const FLAKE_SHAPES = [
+  { barbs: [[0.45, 0.3], [0.72, 0.2]], plate: 0 },
+  { barbs: [[0.35, 0.18], [0.55, 0.26], [0.78, 0.14]], plate: 0 },
+  { barbs: [[0.6, 0.35]], plate: 0.28 },
+  { barbs: [[0.5, 0.22]], plate: 0.45 },
+];
+
+/* =====================================================================
+   PROJECTION + SHADING
+   ===================================================================== */
+function makeView(theta, elevDeg) {
+  const c = Math.cos(theta), s = Math.sin(theta), ce = Math.cos(elevDeg * DEG), se = Math.sin(elevDeg * DEG);
+  const F = SPEC.camera.distance, Z = SPEC.camera.zoom, OY = SPEC.camera.offsetY;
+  const L = SPEC.light, ld = norm([Math.sin(L.azimuthDeg * DEG), Math.sin(L.elevationDeg * DEG), Math.cos(L.azimuthDeg * DEG)]);
+  const half = norm(add(ld, [0, 0, 1]));              // halfway between light and viewer -> glints
+  return {
+    // world point -> [screenX, screenY, depth]; depth > 0 means nearer the viewer
+    project(p) {
+      const x = p[0] * c + p[2] * s, z = -p[0] * s + p[2] * c;    // spin about the trunk
+      const y2 = p[1] * ce - z * se, z2 = p[1] * se + z * ce;       // camera above, looking slightly down
+      const k = F / (F - z2) * Z;
+      return [x * k, -y2 * k + OY, z2];
+    },
+    // brightness of a piece lying in the half-plane at azimuth `az` (null = trunk / star)
+    planeLight(az) {
+      if (az === null) return { face: 1, glint: 0 };
+      const nx = -Math.sin(az * DEG), nz = Math.cos(az * DEG);      // plane normal (horizontal)
+      const rx = nx * c + nz * s, rz = -nx * s + nz * c;
+      const face = Math.abs(rz);                                    // 1 = plane faces camera, 0 = edge-on
+      const glint = Math.pow(Math.abs(rx * half[0] + rz * half[2]), SPEC.look.glintPower);
+      return { face, glint };
+    },
+  };
+}
+function intensity(view, az, depth) {
+  const K = SPEC.look, { face, glint } = view.planeLight(az);
+  const dz = Math.min(1, Math.max(0, (depth + 420) / 840));         // 0 = far side of the tree, 1 = near side
+  const depthCue = K.depthFar + (K.depthNear - K.depthFar) * dz;
+  return Math.min(1.6, depthCue * (K.edgeOnFloor + (1 - K.edgeOnFloor) * face) + glint * 0.9);
+}
+
+/* =====================================================================
+   RENDER – lines are drawn into two layers (white core, blue halo),
+   then the halo is blurred and everything is added together for the glow.
+   ===================================================================== */
+const canvas = document.getElementById("stage"), ctx = canvas.getContext("2d");
+const coreC = document.createElement("canvas"), haloC = document.createElement("canvas");
+let N = 0;
+function resize(px) {
+  N = Math.round(px * (window.devicePixelRatio || 1));
+  for (const c of [canvas, coreC, haloC]) { c.width = c.height = N; }
+  canvas.style.width = canvas.style.height = px + "px";
+}
+const rgba = (c, a) => `rgba(${c.map(Math.round).join(",")},${a})`;
+/* Colour of an accented piece for a layer: the halo is the pure accent, the core is the accent warmed with white. */
+function accentColor(ci, layer, fallback) {
+  if (ci < 0) return fallback;
+  const c = SPEC.accents.colors[ci], w = SPEC.accents.coreWhite[ci];
+  return layer === "core" ? c.map(v => v + (255 - v) * w) : c;
+}
+const accentBoost = (ci, layer) => ci >= 0 && layer === "halo" ? SPEC.accents.haloBoost[ci] : 1;
+const BUCKETS = 10;
+
+function drawLayer(g, geo, view, color, widthMul, alphaMul, blend, weights, layer) {
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, N, N);
+  g.setTransform(N / 1000, 0, 0, N / 1000, N / 2, N / 2);
+  g.globalCompositeOperation = blend;
+  g.lineCap = "round";
+  // Batch segments by width and brightness so each batch is one stroke call.
+  const batches = new Map();
+  for (const sg of geo.segs) {
+    const a = view.project(sg.a), b = view.project(sg.b);
+    const I = intensity(view, sg.az, (a[2] + b[2]) / 2) * weights[sg.k];
+    const key = sg.k + ":" + Math.min(BUCKETS, Math.round(I / 1.6 * BUCKETS));
+    if (!batches.has(key)) batches.set(key, []);
+    batches.get(key).push(a[0], a[1], b[0], b[1]);
+  }
+  for (const [key, arr] of batches) {
+    const [kind, b] = key.split(":"), bkt = +b;
+    if (bkt === 0) continue;
+    g.lineWidth = SPEC.tree.widths[kind] * widthMul;
+    g.strokeStyle = rgba(color, Math.min(1, alphaMul * bkt / BUCKETS * 1.6));
+    g.beginPath();
+    for (let i = 0; i < arr.length; i += 4) { g.moveTo(arr[i], arr[i + 1]); g.lineTo(arr[i + 2], arr[i + 3]); }
+    g.stroke();
+  }
+  // Spear-head crystals: faint fill plus bright edges.
+  for (const tp of geo.tips) {
+    const P = tp.pts.map(p => view.project(p));
+    const I = Math.min(1, intensity(view, tp.az, P[0][2]) / 1.6 * 1.3);
+    g.beginPath(); P.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath();
+    const col = accentColor(tp.ci, layer, color), fillA = tp.ci < 0 ? 0.35 : SPEC.accents.ornamentFill;
+    const am = alphaMul * accentBoost(tp.ci, layer);
+    g.fillStyle = rgba(col, Math.min(1, fillA * I * am)); g.fill();
+    g.lineWidth = 1.4 * widthMul; g.strokeStyle = rgba(col, Math.min(1, I * am)); g.stroke();
+  }
+}
+
+/* Six-armed snowflake star on top: always faces the viewer and turns slowly in its own plane. */
+function drawStar(g, view, t, color, widthMul, alphaMul) {   // t = loop time
+  const S = SPEC.star, top = view.project([0, SPEC.tree.trunkTop + S.radius * 0.95, 0]);
+  const k = SPEC.camera.distance / (SPEC.camera.distance - top[2]) * SPEC.camera.zoom, R = S.radius * k;
+  const rot = t / M.duration * S.turnsPerLoop * 2 * Math.PI;
+  g.save(); g.translate(top[0], top[1]); g.rotate(rot);
+  g.lineCap = "round"; g.strokeStyle = rgba(color, alphaMul);
+  for (let i = 0; i < 6; i++) {
+    g.save(); g.rotate(i * Math.PI / 3);
+    g.lineWidth = 3.2 * widthMul;
+    g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -R); g.stroke();
+    g.lineWidth = 2 * widthMul;
+    for (const [f, l] of [[0.4, 0.32], [0.7, 0.22]]) {
+      for (const sd of [-1, 1]) {
+        g.beginPath(); g.moveTo(0, -R * f);
+        g.lineTo(sd * Math.sin(60 * DEG) * R * l, -R * f - Math.cos(60 * DEG) * R * l); g.stroke();
+      }
+    }
+    g.restore();
+  }
+  g.lineWidth = 1.6 * widthMul;                       // small hexagonal plate at the centre
+  g.beginPath();
+  for (let i = 0; i <= 6; i++) { const a = i * Math.PI / 3; g[i ? "lineTo" : "moveTo"](Math.sin(a) * R * 0.18, -Math.cos(a) * R * 0.18); }
+  g.stroke();
+  g.restore();
+}
+
+/* Falling flakes: 2D snowflakes placed in 3D. Tumbling squashes them (they turn edge-on) and they
+   twinkle when they face the viewer. Drawn in world space (they no longer turn with the tree). */
+function drawFlakes(g, world, t, color, widthMul, alphaMul, layer) {
+  const K = SPEC.look;
+  g.lineCap = "round";
+  for (const fl of FLAKES) {
+    const st = flakeAt(fl, t);
+    if (!st || st.fade <= 0) continue;
+    const [x, y, z] = world.project(st.pos);
+    if (y > 560 || Math.abs(x) > 560) continue;
+    const k = SPEC.camera.distance / (SPEC.camera.distance - z) * SPEC.camera.zoom, R = fl.size * k;
+    const face = Math.abs(Math.cos(st.tumble));
+    const dz = clamp((z + 420) / 840), depthCue = K.depthFar + (K.depthNear - K.depthFar) * dz;
+    const a = st.fade * depthCue * (0.45 + 0.55 * face + 0.8 * Math.pow(face, 30)) * alphaMul;
+    g.save(); g.translate(x, y); g.rotate(st.rot); g.scale(1, Math.max(0.08, face)); g.rotate(-st.rot * 0.3);
+    g.strokeStyle = rgba(accentColor(fl.ci, layer, color), Math.min(1, a * accentBoost(fl.ci, layer))); g.lineWidth = Math.max(0.6, R * 0.09) * widthMul;
+    const shp = FLAKE_SHAPES[fl.shape];
+    g.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const ca = Math.cos(i * Math.PI / 3), sa = Math.sin(i * Math.PI / 3);
+      const P = (u, v) => [u * sa * R + v * ca * R, -u * ca * R + v * sa * R];   // arm-local (along, across) -> screen
+      g.moveTo(...P(0, 0)); g.lineTo(...P(1, 0));
+      for (const [f, l] of shp.barbs) for (const sd of [-1, 1]) { g.moveTo(...P(f, 0)); g.lineTo(...P(f + l * 0.5, sd * l * 0.866)); }
+      if (shp.plate) { const n = P(shp.plate, 0), m = (() => { const c2 = Math.cos((i + 1) * Math.PI / 3), s2 = Math.sin((i + 1) * Math.PI / 3); return [shp.plate * s2 * R, -shp.plate * c2 * R]; })();
+                       g.moveTo(...n); g.lineTo(...m); }
+    }
+    g.stroke();
+    g.restore();
+  }
+}
+
+/* Everything that changes with time, in one place (the Python renderer will mirror this). */
+function stateAt(t) {
+  const rps = revPerSec(t), u = t - M.burstAt;
+  const glow = 1 + M.glowWithSpeed * (rps - M.idleRevPerSec) / (M.peakRevPerSec - M.idleRevPerSec)
+                 + (u >= 0 ? SPEC.burst.flash * Math.exp(-u / SPEC.burst.flashDecay) : 0);
+  const sp = (rps - M.idleRevPerSec) / (M.peakRevPerSec - M.idleRevPerSec);
+  const bg = SPEC.burst.bgWithSpeed * (u < 0 ? sp : 0) + (u >= 0 ? SPEC.burst.bgFlash * Math.exp(-u / SPEC.burst.bgFlashDecay) : 0);
+  const phase = t < M.spinUpStart ? "idle" : t < M.burstAt ? "spin-up" : t < M.burstAt + M.dropTime ? "BURST" : "flurry";
+  return { t, theta: angleAt(t), rps, glow, bg, phase };
+}
+
+function render(t, elev) {
+  const s = stateAt(t), geo = GEO, view = makeView(s.theta, elev), world = makeView(0, elev), K = SPEC.look;
+  const core = coreC.getContext("2d"), halo = haloC.getContext("2d");
+  drawLayer(core, geo, view, K.core, 1, 1, "source-over", SPEC.tree.coreWeight, "core");                 // core: overlaps don't pile up
+  drawLayer(halo, geo, view, K.halo, 1.8, K.haloAlpha * s.glow, "lighter", SPEC.tree.haloWeight, "halo");  // halo: adds up into a glow
+  drawStar(core, view, t, K.core, 1, 1);
+  drawStar(halo, view, t, K.halo, 2.4, Math.min(1, s.glow));
+  core.globalCompositeOperation = "lighter"; halo.globalCompositeOperation = "lighter";
+  drawFlakes(core, world, t, K.core, 1, 1, "core");
+  drawFlakes(halo, world, t, K.halo, 2.2, 0.8, "halo");
+
+  // Background: dark navy fading to black.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = "source-over"; ctx.filter = "none";
+  const bg = ctx.createRadialGradient(N / 2, N / 2, 0, N / 2, N / 2, N * 0.72);
+  bg.addColorStop(0, rgba(SPEC.background.inner, 1)); bg.addColorStop(1, rgba(SPEC.background.outer, 1));
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, N, N);
+  // Background lit by the tree's energy: builds a little with speed, flashes at the burst.
+  if (s.bg > 0.002) {
+    const B = SPEC.burst, cy = N / 2 + B.bgCenterY * N / 1000;
+    const fl = ctx.createRadialGradient(N / 2, cy, 0, N / 2, cy, N * 0.75);
+    fl.addColorStop(0, rgba(B.bgColor, Math.min(1, s.bg)));
+    fl.addColorStop(0.45, rgba(B.bgColor, Math.min(1, s.bg) * 0.35));
+    fl.addColorStop(1, rgba(B.bgColor, 0));
+    ctx.globalCompositeOperation = "lighter"; ctx.fillStyle = fl; ctx.fillRect(0, 0, N, N);
+    ctx.globalCompositeOperation = "source-over";
+  }
+  // Glow = wide blurred halo + tight blurred halo + sharp core, all added together.
+  ctx.globalCompositeOperation = "lighter";
+  ctx.filter = `blur(${K.blurFar * N / 1000}px)`;  ctx.drawImage(haloC, 0, 0);
+  ctx.filter = `blur(${K.blurNear * N / 1000}px)`; ctx.drawImage(haloC, 0, 0);
+  ctx.filter = "none"; ctx.drawImage(coreC, 0, 0);
+  ctx.globalCompositeOperation = "source-over";
+  return s;
+}
+
+/* ---------------- playback / UI ---------------- */
+const GEO = buildTree(), FLAKES = buildFlakes(GEO);
+const $ = id => document.getElementById(id);
+let playing = true, t = 0, last = performance.now(), fps = 0;
+$("scrub").max = M.duration;
+resize(480);
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (playing) t = (t + dt) % M.duration;
+  const s = render(t, +$("elev").value);
+  fps = fps * 0.9 + (dt > 0 ? 1 / dt : 0) * 0.1;
+  $("scrub").value = t; $("tlabel").textContent = t.toFixed(2) + " s";
+  $("elevV").textContent = $("elev").value;
+  $("debug").textContent = $("dbg").checked
+    ? `phase ${s.phase}   ${s.rps.toFixed(2)} rev/s   angle ${((s.theta / DEG) % 360).toFixed(1)}°   glow ${s.glow.toFixed(2)}   bg ${s.bg.toFixed(2)}   wind-up power ${SPIN_POWER.toFixed(3)}\n` +
+      `segments ${GEO.segs.length}  crystals ${GEO.tips.length}  flakes ${FLAKES.length}  fps ${fps.toFixed(0)}` : "";
+  requestAnimationFrame(tick);
+}
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; };
+$("scrub").oninput = e => { t = +e.target.value; playing = false; $("play").textContent = "Play"; };
+$("size").onchange = e => resize(+e.target.value);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VUSI watch – preview</title>
+<style>
+  /* Same font files the Python renderer uses, so both draw identical lettering. */
+  @font-face { font-family: "VusiSans"; src: url("fonts/Poppins-Regular.ttf"); font-weight: 400; }
+  @font-face { font-family: "VusiSans"; src: url("fonts/Poppins-Medium.ttf");  font-weight: 500; }
+  @font-face { font-family: "VusiSans"; src: url("fonts/Poppins-Bold.ttf");    font-weight: 700; }
+  body { margin: 0; background: #151515; color: #ccc; font: 14px system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+  #stage { width: 480px; height: 480px; background: #000; }
+  #stage text { font-family: "VusiSans", sans-serif; }
+  .controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  #scrub { width: 360px; }
+  #debug { font-family: ui-monospace, Menlo, monospace; white-space: pre; color: #9c9; min-height: 5em; }
+  button { min-width: 70px; }
+  #tlabel { display: inline-block; width: 4.5em; text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+<!-- The shared model of the watch and its animation (also read by render_watch.py). -->
+<script src="watch_spec.js"></script>
+</head>
+<body>
+<svg id="stage" viewBox="-500 -500 1000 1000" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="controls">
+  <button id="play">Pause</button>
+  <input type="range" id="scrub" min="0" step="0.01" value="0">
+  <span id="tlabel">0.00 s</span>
+  <label>Preview <select id="size"><option>480</option><option>720</option><option>1080</option></select></label>
+  <label><input type="checkbox" id="dbg"> Debug overlay</label>
+</div>
+<div id="debug"></div>
+
+<script>
+"use strict";
+/* Browser renderer for the model in watch_spec.js. render_watch.py is its twin for video output:
+   the structure and function names match so a change in one is easy to mirror in the other. */
+const TL = SPEC.timeline;
+
+/* ---------------- small helpers ---------------- */
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+const DEG = Math.PI / 180;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = t => { t = clamp(t); return t * t * (3 - 2 * t); };
+const lerp = (a, b, f) => a + (b - a) * f;
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+const rgb = c => c.length > 3 ? `rgba(${c.slice(0, 3).map(Math.round).join(",")},${c[3]})` : `rgb(${c.map(Math.round).join(",")})`;
+const pt = (watchDeg, r) => [r * Math.sin(watchDeg * DEG), -r * Math.cos(watchDeg * DEG)];
+const pts = arr => arr.map(p => p.join(",")).join(" ");
+const LIGHT_ANGLE = Math.atan2(SPEC.light.dy, SPEC.light.dx);
+
+/* How brightly a flat facet is lit, given the screen angle its surface normal points. Moving parts
+   are re-shaded every frame, so highlights stay with the light instead of rotating with the part. */
+function facetLight(normalAngle, ambient = 0.28) {
+  const d = Math.cos(normalAngle) * SPEC.light.dx + Math.sin(normalAngle) * SPEC.light.dy;
+  return ambient + (1 - ambient) * Math.max(0, d);
+}
+function goldShade(b) {
+  const g = SPEC.gold;
+  return rgb(b < 0.5 ? mix(g.lo, g.mid, b / 0.5) : mix(g.mid, g.hi, (b - 0.5) / 0.5));
+}
+function annulus(r1, r2) {
+  const c = r => `M ${r} 0 A ${r} ${r} 0 1 0 ${-r} 0 A ${r} ${r} 0 1 0 ${r} 0 Z`;
+  return c(r2) + " " + c(r1);
+}
+function sector(r1, r2, w0, w1) {
+  const [a, b] = [pt(w0, r2), pt(w1, r2)], [c, d] = [pt(w1, r1), pt(w0, r1)];
+  const large = (w1 - w0) > 180 ? 1 : 0;
+  return `M ${a} A ${r2} ${r2} 0 ${large} 1 ${b} L ${c} A ${r1} ${r1} 0 ${large} 0 ${d} Z`;
+}
+function txt(parent, s, x, y, size, weight, attrs = {}) {
+  const t = el("text", { x, y, "text-anchor": "middle", "dominant-baseline": "central",
+                         "font-size": size, "font-weight": weight, ...attrs }, parent);
+  t.textContent = s;
+  return t;
+}
+
+/* =====================================================================
+   BUILD – create the static scene once; keep handles to moving parts.
+   ===================================================================== */
+const svg = document.getElementById("stage");
+const live = {};
+
+function build() {
+  const S = SPEC;
+  const defs = el("defs", {}, svg);
+  el("feGaussianBlur", { stdDeviation: S.shadow.blur }, el("filter", { id: "blur", x: "-20%", y: "-20%", width: "140%", height: "140%" }, defs));
+  const lin = (id, stops, x1 = "15%", y1 = "5%", x2 = "85%", y2 = "95%") => {
+    const g = el("linearGradient", { id, x1, y1, x2, y2 }, defs);
+    stops.forEach(([o, c, a = 1]) => el("stop", { offset: o, "stop-color": c, "stop-opacity": a }, g));
+  };
+  const G = S.gold;
+  lin("goldRing", [[0, rgb(G.hi)], [0.35, rgb(G.mid)], [0.55, rgb(G.lo)], [0.75, rgb(G.mid)], [1, rgb(G.lo)]]);
+  lin("goldText", [[0, rgb(G.hi)], [0.5, rgb(G.mid)], [1, rgb(G.lo)]], "0%", "0%", "0%", "100%");
+  lin("steel", [[0, "#f2f2f2"], [0.5, "#8a8f94"], [1, "#d6d9dc"]]);
+  lin("glare", [[0, "#fff", 0.13], [0.45, "#fff", 0]]);
+  const vig = el("radialGradient", { id: "vignette" }, defs);
+  el("stop", { offset: 0.55, "stop-color": "#000", "stop-opacity": 0 }, vig);
+  el("stop", { offset: 1, "stop-color": "#000", "stop-opacity": 0.5 }, vig);
+  const hub = el("radialGradient", { id: "hub", cx: "35%", cy: "30%" }, defs);
+  el("stop", { offset: 0, "stop-color": rgb(G.hi) }, hub);
+  el("stop", { offset: 1, "stop-color": rgb(G.lo) }, hub);
+  el("circle", { r: S.dial.r }, el("clipPath", { id: "dialClip" }, defs));
+
+  // --- Case and bezel ------------------------------------------------
+  el("circle", { r: S.caseR, fill: rgb(S.caseColor) }, svg);
+  el("path", { d: annulus(S.bezel.rInner, S.bezel.rOuter), "fill-rule": "evenodd", fill: "url(#goldRing)" }, svg);
+  live.bezel = el("g", {}, svg);
+  live.gripFaces = [];
+  const n = S.bezel.notches, half = 180 / n;
+  for (let i = 0; i < n; i++) {
+    const w = i * 360 / n;
+    for (const side of [-1, 1]) {
+      const q = [pt(w, S.bezel.rOuter), pt(w + side * half, S.bezel.rOuter), pt(w + side * half, S.bezel.gripOuter), pt(w, S.bezel.gripOuter)];
+      live.gripFaces.push({ w, side, node: el("polygon", { points: pts(q) }, live.bezel) });
+    }
+  }
+  const eng = rgb(S.engrave);
+  for (let m = 1; m < 60; m++) {
+    const w = m * 6, major = m % 5 === 0;
+    const [x1, y1] = pt(w, major ? 446 : 452), [x2, y2] = pt(w, 470);
+    el("line", { x1, y1, x2, y2, stroke: eng, "stroke-width": major ? 5 : 2.5 }, live.bezel);
+    if (m % 10 === 0) {
+      const [x, y] = pt(w, 424);
+      txt(live.bezel, m, x, y, 32, 700, { transform: `rotate(${w} ${x} ${y})`, fill: eng });
+    }
+  }
+  el("polygon", { points: pts([[0, -472], [-22, -432], [22, -432]]), fill: eng }, live.bezel);
+  el("circle", { cx: 0, cy: -446, r: 7, fill: rgb(S.lume) }, live.bezel);
+
+  // --- Rehaut, sunburst dial, chapter ring ----------------------------
+  el("path", { d: annulus(S.rehaut.rInner, S.rehaut.rOuter), "fill-rule": "evenodd", fill: "url(#steel)" }, svg);
+  const dial = el("g", { "clip-path": "url(#dialClip)" }, svg);
+  const W = 360;                       // SVG has no sweep gradient, so the sunburst is drawn as thin wedges
+  for (let i = 0; i < W; i++) {
+    const w0 = i * 360 / W, w1 = w0 + 360 / W + 0.4;
+    const theta = ((w0 + w1) / 2 - 90) * DEG;
+    const b = Math.pow(0.5 + 0.5 * Math.cos(2 * (theta - LIGHT_ANGLE)), S.dial.lobePower);
+    el("path", { d: `M0,0 L${pt(w0, S.dial.r + 2)} L${pt(w1, S.dial.r + 2)} Z`,
+                 fill: rgb(mix(S.dial.dark, S.dial.bright, S.dial.lobeFloor + (1 - S.dial.lobeFloor) * b)) }, dial);
+  }
+  el("circle", { r: S.dial.r, fill: "url(#vignette)" }, svg);
+  const C = S.chapter, trackCol = rgb(S.track);
+  el("circle", { r: C.rOuter + 1, fill: "none", stroke: trackCol, "stroke-width": 1.5 }, svg);
+  for (let m = 0; m < 60; m++) {
+    const w = m * 6, major = m % 5 === 0;
+    const [x1, y1] = pt(w, major ? C.rMajor : C.rMinor), [x2, y2] = pt(w, C.rOuter);
+    el("line", { x1, y1, x2, y2, stroke: trackCol, "stroke-width": major ? 4 : 2 }, svg);
+  }
+
+  // --- Tach markings (faded in/out). 12 o'clock = 0 rpm, each hour marker = 1000 rpm.
+  const T = S.tach;
+  live.tach = el("g", { opacity: 0 }, svg);
+  el("path", { d: sector(C.rMajor - 2, C.rOuter + 1, T.redFromDeg, T.redToDeg), fill: "#d42020", opacity: 0.9 }, live.tach);
+  for (let k = 0; k <= 8; k++) {
+    const [x, y] = pt(k * 30, k === 0 ? T.zeroR : T.numeralR);
+    txt(live.tach, k, x, y, T.numeralSize, 700, { fill: k >= 7 ? "#ff4a3a" : "#f2f4ea" });
+  }
+  txt(live.tach, T.label, 0, T.labelY, T.labelSize, 400, { fill: "#f2f4ea", "letter-spacing": 2 });
+
+  // --- Applied indices --------------------------------------------------
+  const idx = S.indices, batons = [];
+  for (let h = 1; h <= 12; h++) {
+    if (h === 6) continue;
+    const hw = idx.width / 2 * (h === 12 ? 0.8 : 1);
+    (h === 12 ? [-15, 15] : [0]).forEach(ox => batons.push({ w: h * 30, ox, hw }));
+  }
+  const idxShadow = el("g", { filter: "url(#blur)", opacity: 0.55,
+                              transform: `translate(${-S.light.dx * idx.shadowLift},${-S.light.dy * idx.shadowLift})` }, svg);
+  for (const b of batons)
+    el("polygon", { points: pts([[b.ox - b.hw, -idx.rOuter], [b.ox + b.hw, -idx.rOuter], [b.ox + b.hw, -idx.rInner], [b.ox - b.hw, -idx.rInner]]),
+                    transform: `rotate(${b.w})`, fill: "#000" }, idxShadow);
+  for (const b of batons) {
+    const g = el("g", { transform: `rotate(${b.w})` }, svg);
+    el("polygon", { points: pts([[b.ox - b.hw, -idx.rOuter], [b.ox, -idx.rOuter], [b.ox, -idx.rInner], [b.ox - b.hw, -idx.rInner]]),
+                    fill: goldShade(facetLight((b.w + 180) * DEG)) }, g);
+    el("polygon", { points: pts([[b.ox, -idx.rOuter], [b.ox + b.hw, -idx.rOuter], [b.ox + b.hw, -idx.rInner], [b.ox, -idx.rInner]]),
+                    fill: goldShade(facetLight(b.w * DEG)) }, g);
+    el("rect", { x: b.ox - b.hw * 0.35, y: -idx.rOuter + 7, width: b.hw * 0.7, height: idx.rOuter - idx.rInner - 14, fill: rgb(S.lume), opacity: 0.9 }, g);
+  }
+
+  // --- Vusi Dot logo, name ------------------------------------------------
+  const lg = S.logo, logo = el("g", { transform: `translate(${lg.cx},${lg.cy}) scale(${lg.scale})` }, svg);
+  el("line", { x1: lg.bar.x1, y1: lg.bar.y1, x2: lg.bar.x2, y2: lg.bar.y2, stroke: "url(#goldText)",
+               "stroke-width": lg.bar.width, "stroke-linecap": "round" }, logo);
+  el("circle", { cx: lg.ring.cx, cy: lg.ring.cy, r: lg.ring.r, fill: "none", stroke: "url(#goldText)", "stroke-width": lg.ring.width }, logo);
+  txt(svg, S.name.text, 0, S.name.y, S.name.size, 700, { fill: "url(#goldText)", "letter-spacing": S.name.spacing });
+  txt(svg, S.subname.text, 0, S.subname.y, S.subname.size, 400, { fill: rgb(S.subname.color), "letter-spacing": S.subname.spacing });
+
+  // --- Date window: a strip of numbers slides behind a clipped aperture ----
+  const D = S.date, F = D.frame;
+  el("rect", { x: D.cx - D.w / 2 - F, y: D.cy - D.h / 2 - F, width: D.w + 2 * F, height: D.h + 2 * F, rx: 7, fill: "url(#goldRing)" }, svg);
+  el("rect", { x: D.cx - D.w / 2, y: D.cy - D.h / 2, width: D.w, height: D.h, rx: 3 }, el("clipPath", { id: "dateClip" }, defs));
+  const win = el("g", { "clip-path": "url(#dateClip)" }, svg);
+  el("rect", { x: D.cx - D.w / 2, y: D.cy - D.h / 2, width: D.w, height: D.h, fill: "#f7f5ee" }, win);
+  live.dateStrip = el("g", {}, win);
+  for (let d = 1; d <= 32; d++) {
+    if (d === S.start.date + 1)          // the wheel's special cell, rolled into view with the tach
+      txt(live.dateStrip, D.tachLabel, D.cx, D.cy + (d - 1) * D.h, D.tachLabelSize, 700, { fill: rgb(D.tachLabelColor) });
+    else
+      txt(live.dateStrip, ((d - 1) % 31) + 1, D.cx, D.cy + (d - 1) * D.h, D.font, 500, { fill: "#111" });
+  }
+  const inner = el("linearGradient", { id: "winShade", x1: 0, y1: 0, x2: 0, y2: 1 }, defs);
+  el("stop", { offset: 0, "stop-color": "#000", "stop-opacity": 0.35 }, inner);
+  el("stop", { offset: 0.25, "stop-color": "#000", "stop-opacity": 0 }, inner);
+  el("rect", { x: D.cx - D.w / 2, y: D.cy - D.h / 2, width: D.w, height: D.h, fill: "url(#winShade)" }, win);
+
+  // --- Hands: shadows (offset away from the light, longer for higher hands), then hands
+  live.hands = {};
+  const shapes = handShapes();
+  for (const name of ["hour", "minute", "second"]) {
+    const h = S.hands[name];
+    const sg = el("g", { filter: "url(#blur)", opacity: S.shadow.opacity, transform: `translate(${-S.light.dx * h.lift},${-S.light.dy * h.lift})` }, svg);
+    live.hands[name] = { shadowRot: el("g", {}, sg) };
+    for (const p of shapes[name].outline) el(p.tag, { ...p.attrs, fill: "#000" }, live.hands[name].shadowRot);
+  }
+  for (const name of ["hour", "minute", "second"]) {
+    const rot = el("g", {}, svg), s = shapes[name];
+    live.hands[name].rot = rot;
+    live.hands[name].left = el("polygon", { points: pts(s.left) }, rot);
+    live.hands[name].right = el("polygon", { points: pts(s.right) }, rot);
+    for (const p of s.extras) el(p.tag, p.attrs, rot);
+  }
+  el("circle", { r: 18, fill: "url(#hub)" }, svg);
+  el("circle", { r: 5, fill: rgb(G.lo) }, svg);
+  el("circle", { r: S.rehaut.rOuter, fill: "url(#glare)" }, svg);
+
+  live.debugLayer = el("g", { visibility: "hidden" }, svg);       // arrow pointing towards the light
+  el("line", { x1: 380, y1: -380, x2: 380 + S.light.dx * 90, y2: -380 + S.light.dy * 90, stroke: "#0f0", "stroke-width": 6 }, live.debugLayer);
+  el("circle", { cx: 380 + S.light.dx * 90, cy: -380 + S.light.dy * 90, r: 10, fill: "#ff0" }, live.debugLayer);
+}
+
+/* Hand geometry in local coordinates (pointing up), split down the centre into two facets. */
+function handShapes() {
+  const H = SPEC.hands, out = {}, lume = rgb(SPEC.lume);
+  for (const name of ["hour", "minute"]) {
+    const { length: L, tail: T, width: W } = H[name];
+    const right = [[0, T], [W * 0.22, T], [W * 0.5, -L * 0.22], [0, -L]];
+    const left = right.map(([x, y]) => [-x, y]);
+    const lumeP = [[-W * 0.14, -L * 0.28], [W * 0.14, -L * 0.28], [W * 0.05, -L * 0.83], [-W * 0.05, -L * 0.83]];
+    out[name] = { left, right, outline: [{ tag: "polygon", attrs: { points: pts(left.concat(right.slice().reverse())) } }],
+                  extras: [{ tag: "polygon", attrs: { points: pts(lumeP), fill: lume, opacity: 0.92 } }] };
+  }
+  const { length: L, tail: T, width: W, counterweight: CW, lollipopR: LR } = H.second;
+  const right = [[0, T], [W * 0.5, T], [W * 0.5, -L], [0, -L - 3]];
+  const left = right.map(([x, y]) => [-x, y]);
+  out.second = { left, right,
+    outline: [{ tag: "polygon", attrs: { points: pts(left.concat(right.slice().reverse())) } },
+              { tag: "circle", attrs: { cy: T * 0.62, r: CW } }, { tag: "circle", attrs: { cy: -L * 0.78, r: LR } }],
+    extras: [{ tag: "circle", attrs: { cy: T * 0.62, r: CW, fill: "url(#hub)" } },
+             { tag: "circle", attrs: { cy: -L * 0.78, r: LR, fill: "url(#hub)" } },
+             { tag: "circle", attrs: { cy: -L * 0.78, r: 6.5, fill: lume } }] };
+  return out;
+}
+
+/* =====================================================================
+   TIMELINE – mirror of Timeline.state() in render_watch.py.
+   ===================================================================== */
+const prog = (t, [a, b]) => clamp((t - a) / (b - a));
+function bezelClicks(t, { start, end, clicks }) {   // ratchet: each click moves in the first half of its slot
+  const p = clamp((t - start) / (end - start)) * clicks;
+  if (p >= clicks) return clicks;
+  const k = Math.floor(p);
+  return k + smooth((p - k) / 0.5);
+}
+function rpmAt(t) {
+  const K = TL.rev;
+  if (t <= K[0][0]) return K[0][1];
+  for (let i = 1; i < K.length; i++)
+    if (t <= K[i][0]) return lerp(K[i - 1][1], K[i][1], smooth((t - K[i - 1][0]) / (K[i][0] - K[i - 1][0])));
+  return K[K.length - 1][1];
+}
+function stateAt(t) {
+  const H0 = SPEC.start.hours;
+  let H, sec, phase;
+  if (t < TL.ffStart)            { phase = "showing time"; H = H0 + t / 3600; sec = t * 6; }
+  else if (t < TL.ffEnd)         { phase = "fast-forward"; const f = smooth(prog(t, [TL.ffStart, TL.ffEnd]));
+                                   H = lerp(H0 + TL.ffStart / 3600, 24, f); sec = lerp(TL.ffStart * 6, 360, f); }
+  else if (t < TL.rewind[0])     { phase = "tachometer";   H = 24; sec = rpmAt(t) / 1000 * 30; }
+  else                           { phase = "rewind";       const f = smooth(prog(t, TL.rewind));
+                                   H = lerp(24, H0, f); sec = lerp(360, 0, f); }
+  const rpm = (t >= TL.ffEnd && t < TL.rewind[0]) ? rpmAt(t) : null;
+  const date = SPEC.start.date + smooth(prog(t, TL.dateToTach)) - smooth(prog(t, TL.dateFromTach));
+  const bezel = -SPEC.bezel.clickDeg * (bezelClicks(t, TL.bezelOut) + bezelClicks(t, TL.bezelBack));
+  const tach = smooth(prog(t, TL.tachIn)) - smooth(prog(t, TL.tachOut));
+  return { phase, H, hourDeg: H * 30, minDeg: H * 360, secDeg: sec, date, bezel, tach, rpm };
+}
+
+/* ---------------- render one frame ---------------- */
+function render(s) {
+  const B = SPEC.bezel;
+  live.bezel.setAttribute("transform", `rotate(${s.bezel})`);
+  for (const f of live.gripFaces)
+    f.node.setAttribute("fill", goldShade(facetLight((f.w + s.bezel - 90 + f.side * B.gripTiltDeg) * DEG, 0.2)));
+  for (const [name, deg] of [["hour", s.hourDeg], ["minute", s.minDeg], ["second", s.secDeg]]) {
+    const h = live.hands[name];
+    h.rot.setAttribute("transform", `rotate(${deg})`);
+    h.shadowRot.setAttribute("transform", `rotate(${deg})`);
+    h.right.setAttribute("fill", goldShade(facetLight(deg * DEG)));
+    h.left.setAttribute("fill", goldShade(facetLight((deg + 180) * DEG)));
+  }
+  live.dateStrip.setAttribute("transform", `translate(0,${-(s.date - 1) * SPEC.date.h})`);
+  live.tach.setAttribute("opacity", s.tach.toFixed(3));
+}
+
+/* ---------------- UI / playback ---------------- */
+build();
+let t = 0, playing = true, last = performance.now();
+const $ = id => document.getElementById(id);
+$("scrub").max = SPEC.duration;
+function fmtTime(H) {
+  const s = Math.round(((H % 24) + 24) % 24 * 3600);
+  return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map(v => String(v).padStart(2, "0")).join(":");
+}
+function show() {
+  const s = stateAt(t);
+  render(s);
+  $("scrub").value = t; $("tlabel").textContent = t.toFixed(2) + " s";
+  const dbg = $("dbg").checked;
+  live.debugLayer.setAttribute("visibility", dbg ? "visible" : "hidden");
+  $("debug").textContent = dbg
+    ? `phase  ${s.phase}\nwatch  ${fmtTime(s.H)}   date ${s.date.toFixed(2)}\nbezel  ${s.bezel.toFixed(1)}°   tach ${s.tach.toFixed(2)}` +
+      (s.rpm !== null ? `   rpm ${Math.round(s.rpm)}` : "")
+    : "";
+}
+function tick(now) {
+  if (playing) t = (t + (now - last) / 1000) % SPEC.duration;
+  last = now;
+  show();
+  requestAnimationFrame(tick);
+}
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; };
+$("scrub").oninput = e => { t = +e.target.value; playing = false; $("play").textContent = "Play"; };
+$("size").onchange = e => { svg.style.width = svg.style.height = e.target.value + "px"; };
+$("dbg").onchange = show;
+document.fonts.ready.then(() => requestAnimationFrame(tick));
+</script>
+</body>
+</html>
