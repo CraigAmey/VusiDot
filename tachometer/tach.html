@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tachometer – preview</title>
+<style>
+  /* Same font files the Python renderer uses. */
+  @font-face { font-family: "TachSans"; src: url("fonts/Poppins-Regular.ttf"); font-weight: 400; }
+  @font-face { font-family: "TachSans"; src: url("fonts/Poppins-Medium.ttf");  font-weight: 500; }
+  @font-face { font-family: "TachSans"; src: url("fonts/Poppins-Bold.ttf");    font-weight: 700; }
+  body { margin: 0; background: #151515; color: #ccc; font: 14px system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+  canvas { width: 480px; height: 480px; background: #000; }
+  .controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .val { display: inline-block; width: 4.5em; font-variant-numeric: tabular-nums; }
+  #debug { font-family: ui-monospace, Menlo, monospace; white-space: pre; color: #9c9; min-height: 1.5em; }
+</style>
+<!-- The shared model of the tachometer (also read by render_tach.py). -->
+<script src="tach_spec.js"></script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div class="controls">
+  <button id="play">Pause</button>
+  <input type="range" id="scrub" min="0" step="0.005" value="0" style="width:300px">
+  <span class="val" id="tlabel">0.00 s</span>
+  <label>Preview <select id="size"><option>480</option><option>720</option><option>1080</option></select></label>
+  <label><input type="checkbox" id="dbg"> Debug</label>
+</div>
+<div id="debug"></div>
+
+<script>
+"use strict";
+/* Browser renderer for the tachometer in tach_spec.js; render_tach.py mirrors it section by section.
+   World units: 1000 x 1000 centred on (0,0); gauge angles clockwise from 12 o'clock. */
+const DEG = Math.PI / 180;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const rgba = (c, a = 1) => `rgba(${c.map(Math.round).join(",")},${clamp(a)})`;
+const pt = (deg, r) => [Math.sin(deg * DEG) * r, -Math.cos(deg * DEG) * r];
+const FONT = "TachSans, Poppins, system-ui, sans-serif";
+
+/* =====================================================================
+   TIMELINE – the needle follows [time, rpm] keyframes using cubic Hermite curves. A keyframe's speed
+   defaults to 0 (the needle eases in and out of it, like the watch); a third value sets the speed in
+   rpm/s so the needle sweeps through without stopping. First and last keyframes are idle -> seamless loop.
+   ===================================================================== */
+function rpmAt(t) {
+  const K = SPEC.rev;
+  if (t <= K[0][0]) return K[0][1];
+  for (let i = 1; i < K.length; i++) {
+    if (t > K[i][0]) continue;
+    const [t0, p0, v0 = 0] = K[i - 1], [t1, p1, v1 = 0] = K[i], T = t1 - t0, u = (t - t0) / T;
+    const u2 = u * u, u3 = u2 * u;
+    return (2 * u3 - 3 * u2 + 1) * p0 + (u3 - 2 * u2 + u) * T * v0 + (-2 * u3 + 3 * u2) * p1 + (u3 - u2) * T * v1;
+  }
+  return K[K.length - 1][1];
+}
+const rpmToDeg = rpm => SPEC.startDeg + (SPEC.endDeg - SPEC.startDeg) * rpm / SPEC.maxRpm;
+
+/* =====================================================================
+   STATIC LAYERS – drawn once.
+   base: background, rim and dial face.   neon: everything that glows but never moves.
+   ===================================================================== */
+function drawBase(g) {
+  const C = SPEC.colors, D = SPEC.dial;
+  g.fillStyle = rgba(C.background); g.fillRect(-500, -500, 1000, 1000);
+  // blue glow behind the rim
+  const glow = g.createRadialGradient(0, 0, D.r * 0.85, 0, 0, D.r * 1.12);
+  glow.addColorStop(0, rgba(C.rimGlow, 0)); glow.addColorStop(0.55, rgba(C.rimGlow, 0.55)); glow.addColorStop(1, rgba(C.rimGlow, 0));
+  g.fillStyle = glow; g.fillRect(-500, -500, 1000, 1000);
+  // rim: a dark ring with a soft highlight
+  g.fillStyle = "#0b0f18"; g.beginPath(); g.arc(0, 0, D.r + D.rimWidth, 0, 2 * Math.PI); g.fill();
+  g.drawImage(makeFace(), -500, -500, 1000, 1000);
+  drawEngravedLogo(g);
+  g.strokeStyle = "rgba(120,160,255,0.35)"; g.lineWidth = 2;
+  g.beginPath(); g.arc(0, 0, D.r + D.rimWidth - 1, 0, 2 * Math.PI); g.stroke();
+}
+
+/* Deterministic random numbers (mulberry32), so both renderers brush the face identically. */
+function rng(seed) {
+  return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let r = Math.imul(seed ^ seed >>> 15, 1 | seed);
+                 r = r + Math.imul(r ^ r >>> 7, 61 | r) ^ r; return ((r ^ r >>> 14) >>> 0) / 4294967296; };
+}
+/* Spun-metal dial face, computed per pixel:
+   colour = blue gradient (centre -> edge) x (1 + brushing) + sheen.
+   Brushing: every thin ring of radius gets its own random brightness (two scales, coarse and fine).
+   Sheen: concentric brushing reflects light along the direction of the light source and opposite it,
+   giving two soft bright lobes - the same trick as the watch's sunburst, turned 90 degrees. */
+function makeFace() {
+  const F = SPEC.face, R = SPEC.dial.r, rand = rng(F.seed);
+  const n = Math.ceil(R * F.brushPerUnit) + 2, coarse = new Float32Array(n), fine = new Float32Array(n * 4 + 2);
+  for (let i = 0; i < n; i++) coarse[i] = rand() * 2 - 1;
+  for (let i = 0; i < fine.length; i++) fine[i] = rand() * 2 - 1;
+  const sample = (tab, x) => { const i = Math.min(tab.length - 2, Math.floor(x)), f = x - i; return tab[i] + (tab[i + 1] - tab[i]) * f; };
+  const c = document.createElement("canvas"); c.width = c.height = N;
+  const g = c.getContext("2d"), img = g.createImageData(N, N), d = img.data, L = F.lightDeg * DEG;
+  // Each pixel averages S x S samples: the brushing rings can be finer than a pixel, and sampling
+  // them once per pixel would alias into moire bands.
+  const S = F.supersample, acc = [0, 0, 0];
+  for (let py = 0; py < N; py++) for (let px = 0; px < N; px++) {
+    const xc = (px + 0.5 - N / 2) * 1000 / N, yc = (py + 0.5 - N / 2) * 1000 / N;
+    if (Math.hypot(xc, yc) > R + 2) continue;
+    acc[0] = acc[1] = acc[2] = 0;
+    let cover = 0;
+    for (let sy = 0; sy < S; sy++) for (let sx = 0; sx < S; sx++) {
+      const x = (px + (sx + 0.5) / S - N / 2) * 1000 / N, y = (py + (sy + 0.5) / S - N / 2) * 1000 / N, r = Math.hypot(x, y);
+      if (r > R) continue;
+      cover++;
+      const u = r / R, th = Math.atan2(x, -y);                       // watch-style angle, 0 = up
+      const brush = F.brush * sample(coarse, r * F.brushPerUnit) + F.fineBrush * sample(fine, r * F.brushPerUnit * 4);
+      const sheen = F.sheenAmount * Math.pow(Math.abs(Math.cos(th - L)), F.sheenPower) * (0.3 + 0.7 * u);
+      const k = 1 - u * u;                                           // gradient eases outwards
+      for (let ch = 0; ch < 3; ch++) acc[ch] += (F.edge[ch] + (F.center[ch] - F.edge[ch]) * k) * (1 + brush) + F.sheen[ch] * sheen;
+    }
+    if (!cover) continue;
+    const o = (py * N + px) * 4;
+    for (let ch = 0; ch < 3; ch++) d[o + ch] = acc[ch] / cover;
+    d[o + 3] = 255 * cover / (S * S);                                // anti-aliased edge
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+function drawNeon(g) {
+  const C = SPEC.colors, T = SPEC.ticks, N = SPEC.numerals;
+  g.lineCap = "butt";
+  // Ticks: minor every minorRpm, major every 1000; red from redFrom up.
+  for (let rpm = 0; rpm <= SPEC.maxRpm; rpm += T.minorRpm) {
+    const major = rpm % 1000 === 0, deg = rpmToDeg(rpm);
+    const [x0, y0] = pt(deg, T.outer - (major ? T.majorLen : T.minorLen)), [x1, y1] = pt(deg, T.outer);
+    g.strokeStyle = rgba(rpm >= SPEC.redFrom ? C.red : C.blue); g.lineWidth = major ? T.majorWidth : T.minorWidth;
+    g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
+  }
+  // Numerals 0-8
+  // Each digit is centred on its own ink (not the font's em-box), so it sits exactly on the circle.
+  g.font = `700 ${N.size}px ${FONT}`; g.textAlign = "left"; g.textBaseline = "alphabetic";
+  for (let k = 0; k * 1000 <= SPEC.maxRpm; k++) {
+    const [x, y] = pt(rpmToDeg(k * 1000), N.r), m = g.measureText(String(k));
+    const cx = (m.actualBoundingBoxRight - m.actualBoundingBoxLeft) / 2, cy = (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    g.fillStyle = rgba(k * 1000 >= SPEC.redFrom ? C.red : C.blue);
+    g.fillText(String(k), x - cx, y + cy);
+  }
+  g.textAlign = "center"; g.textBaseline = "middle";
+  // Units, name and logo
+  const U = SPEC.units, L = SPEC.label;
+  g.fillStyle = rgba(C.label);                              // units in the same Marina Bay Blue as the name
+  g.font = `italic 700 ${U.smallSize}px ${FONT}`; g.fillText(U.small, 0, U.smallY);
+  g.font = `700 ${U.bigSize}px ${FONT}`; spaced(g, U.big, 0, U.bigY, 6);
+  g.fillStyle = rgba(C.label); g.font = `600 ${L.size}px ${FONT}`; spaced(g, L.text, 0, L.y, L.spacing);
+  // hub rim (the black hub itself is drawn over the needle each frame)
+  g.strokeStyle = rgba(C.blue); g.lineWidth = SPEC.hub.rimWidth;
+  g.beginPath(); g.arc(0, 0, SPEC.hub.r, 0, 2 * Math.PI); g.stroke();
+}
+/* Centred text with letter spacing (canvas has no portable letter-spacing). */
+function spaced(g, s, x, y, sp) {
+  const w = [...s].map(ch => g.measureText(ch).width), total = w.reduce((a, b) => a + b, 0) + sp * (s.length - 1);
+  let cx = x - total / 2;
+  g.textAlign = "left";
+  [...s].forEach((ch, i) => { g.fillText(ch, cx, y); cx += w[i] + sp; });
+  g.textAlign = "center";
+}
+function drawLogo(g, col) {
+  const Lg = SPEC.logo;
+  g.save(); g.translate(Lg.cx, Lg.cy); g.scale(Lg.scale, Lg.scale);
+  g.strokeStyle = rgba(col); g.lineCap = "round";
+  g.lineWidth = Lg.bar.width; g.beginPath(); g.moveTo(Lg.bar.x1, Lg.bar.y1); g.lineTo(Lg.bar.x2, Lg.bar.y2); g.stroke();
+  g.lineWidth = Lg.ring.width; g.beginPath(); g.arc(Lg.ring.cx, Lg.ring.cy, Lg.ring.r, 0, 2 * Math.PI); g.stroke();
+  g.restore();
+}
+
+/* The logo sunk into the dial. With the light from the upper left, the recess's upper-left wall casts a
+   shadow onto the floor and the lower-right wall catches the light. Each band is "the logo minus the
+   logo shifted by the wall depth": shift away from the light for the shadow, towards it for the highlight. */
+function drawEngravedLogo(g) {
+  const Lg = SPEC.logo, a = SPEC.face.lightDeg * DEG;
+  const away = [-Math.sin(a), Math.cos(a)];                 // unit vector pointing away from the light
+  const band = (dx, dy, col, alpha, blur) => {
+    const c = document.createElement("canvas"); c.width = c.height = N;
+    const t = c.getContext("2d"); world(t);
+    drawLogo(t, [255, 255, 255]);
+    t.globalCompositeOperation = "destination-out";
+    t.translate(dx, dy); drawLogo(t, [255, 255, 255]);
+    t.globalCompositeOperation = "source-in";              // recolour what's left of the band
+    t.setTransform(1, 0, 0, 1, 0, 0); t.fillStyle = rgba(col, alpha); t.fillRect(0, 0, N, N);
+    g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.filter = `blur(${blur * N / 1000}px)`; g.drawImage(c, 0, 0); g.restore();
+  };
+  // floor: dark blue, letting a little of the brushed face show through
+  g.save(); g.globalAlpha = Lg.floorAlpha; drawLogo(g, Lg.floor); g.restore();
+  band(away[0] * Lg.depth, away[1] * Lg.depth, [0, 0, 0], Lg.shadowAlpha, 1.2);
+  band(-away[0] * Lg.depth * 0.5, -away[1] * Lg.depth * 0.5, Lg.highlight, Lg.highlightAlpha, 0.6);
+}
+
+/* =====================================================================
+   PER FRAME – the needle (glowing red) and the black hub over its base.
+   ===================================================================== */
+function drawNeedle(g, deg) {
+  const Nd = SPEC.needle, H = SPEC.hub;
+  g.save(); g.rotate(deg * DEG);
+  g.fillStyle = rgba(SPEC.colors.red);
+  g.beginPath();
+  g.moveTo(-Nd.baseWidth / 2, -H.r + 4); g.lineTo(Nd.baseWidth / 2, -H.r + 4);
+  g.lineTo(Nd.tipWidth / 2, -Nd.length); g.lineTo(-Nd.tipWidth / 2, -Nd.length); g.closePath(); g.fill();
+  g.restore();
+}
+function drawHub(g, deg) {
+  const H = SPEC.hub, Nd = SPEC.needle;
+  g.save(); g.rotate(deg * DEG);                       // short dark counterweight stub opposite the needle
+  g.fillStyle = "#15171c"; g.strokeStyle = "#3a3f4a"; g.lineWidth = 2;
+  g.beginPath(); g.roundRect(-9, H.r - 6, 18, Nd.tail + 6, 6); g.fill(); g.stroke();
+  g.restore();
+  g.fillStyle = "#000"; g.beginPath(); g.arc(0, 0, H.r - H.rimWidth / 2, 0, 2 * Math.PI); g.fill();
+}
+
+/* ---------------- compositing ---------------- */
+const canvas = document.getElementById("stage"), ctx = canvas.getContext("2d");
+const baseC = document.createElement("canvas"), neonC = document.createElement("canvas"), needleC = document.createElement("canvas");
+let N = 0;
+const world = g => g.setTransform(N / 1000, 0, 0, N / 1000, N / 2, N / 2);
+function resize(px) {
+  N = Math.round(px * (window.devicePixelRatio || 1));
+  for (const c of [canvas, baseC, neonC, needleC]) c.width = c.height = N;
+  canvas.style.width = canvas.style.height = px + "px";
+  world(baseC.getContext("2d")); drawBase(baseC.getContext("2d"));
+  world(neonC.getContext("2d")); drawNeon(neonC.getContext("2d"));
+}
+/* Add a layer with a neon glow: two blurred copies plus the sharp original. */
+function glowOnto(src, amount) {
+  const G = SPEC.glow;
+  ctx.globalCompositeOperation = "lighter";
+  ctx.globalAlpha = amount;
+  ctx.filter = `blur(${G.blurFar * N / 1000}px)`;  ctx.drawImage(src, 0, 0);
+  ctx.filter = `blur(${G.blurNear * N / 1000}px)`; ctx.drawImage(src, 0, 0);
+  ctx.globalAlpha = 1; ctx.filter = "none"; ctx.globalCompositeOperation = "source-over";
+  ctx.drawImage(src, 0, 0);
+}
+function render(t) {
+  const deg = rpmToDeg(rpmAt(t));
+  const ng = needleC.getContext("2d");
+  ng.setTransform(1, 0, 0, 1, 0, 0); ng.clearRect(0, 0, N, N); world(ng); drawNeedle(ng, deg);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.filter = "none"; ctx.globalCompositeOperation = "source-over";
+  ctx.drawImage(baseC, 0, 0);
+  glowOnto(neonC, SPEC.glow.amount);
+  glowOnto(needleC, SPEC.glow.needleAmount);
+  world(ctx); drawHub(ctx, deg); ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+/* ---------------- playback / UI ---------------- */
+const $ = id => document.getElementById(id);
+let playing = true, t = 0, last = performance.now();
+$("scrub").max = SPEC.duration;
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (playing) t = (t + dt) % SPEC.duration;
+  render(t);
+  $("scrub").value = t; $("tlabel").textContent = t.toFixed(2) + " s";
+  $("debug").textContent = $("dbg").checked ? `rpm ${Math.round(rpmAt(t))}   needle ${rpmToDeg(rpmAt(t)).toFixed(1)}°` : "";
+  requestAnimationFrame(tick);
+}
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; };
+$("scrub").oninput = e => { t = +e.target.value; playing = false; $("play").textContent = "Play"; };
+$("size").onchange = e => resize(+e.target.value);
+Promise.all(["400", "500", "700"].map(w => document.fonts.load(`${w} 40px TachSans`))).catch(() => {}).finally(() => { resize(480); requestAnimationFrame(tick); });
+</script>
+</body>
+</html>
