@@ -11,11 +11,13 @@ decision was made.
 | | Project | What it does |
 |---|---|---|
 | <img src="watch/preview.jpg" width="200"> | [**watch**](watch/) | A gold-and-green luxury watch face. Shows the time, ratchets its bezel, then the hands sweep into a working tachometer that revs to 7000 rpm while the date window rolls to RPM. 10 s loop. |
+| <img src="visualizer/preview.jpg" width="200"> | [**visualizer**](visualizer/) | A radial music visualizer that writes its own soundtrack: synthesised EDM, analysed into frequency bands and drawn as glowing bars around a carbon-fibre medallion. Seamless 10 s loop, with sound. |
 | <img src="snowtree/preview.jpg" width="200"> | [**snowtree**](snowtree/) | A Christmas tree made of snowflake crystals with LED-coloured ornaments. It winds up to 2.6 rev/s and bursts into a flurry of snowflakes, lighting up the sky, then drops back to a gentle spin. 15 s loop. |
 
 ## How the projects are built
 
-Each project follows the same pattern:
+The watch and snowflake tree follow the same pattern (the visualizer is a single Python script that also
+generates its audio):
 
 - **`*_spec.js`: the model.** Every dimension, colour and timing lives in one file, shared by both renderers.
 - **`*.html`: live preview.** Open it in a browser to play, pause and scrub through the animation.
@@ -34,5 +36,6 @@ python render_snowtree.py --size 1080
 
 ## Licence
 
-Code: MIT (see [LICENSE](LICENSE)). The Poppins font files in `watch/fonts` are under the SIL Open Font
-License (see `watch/fonts/OFL.txt`).
+Code: MIT (see [LICENSE](LICENSE)). Bundled fonts keep their own licences: Poppins in `watch/fonts`
+(SIL Open Font License, see `OFL.txt`) and the treble-clef subset of GNU FreeFont in `visualizer/fonts`
+(GPL with font exception, see `FONT-LICENSE.txt`).
