@@ -9,6 +9,8 @@
 // face                 spun-metal finish: blue gradient (centre -> edge), concentric brushing (random
 //                      brightness per thin ring, seeded), and a sheen where the brushing catches the light
 // ticks                minor tick every minorRpm; lengths and widths are in world units
+// hub.cap              the needle's hub cap: the same spun-metal recipe as the face, darker, plus a soft
+//                      domed highlight (spot) offset towards the light
 // numerals.r           radius each numeral's centre sits on (centred on the digit's own shape)
 // needle               from the hub edge to `length`; tail = short dark stub on the other side
 // logo                 engraved into the dial: dark blue floor, shadowed on the side towards the light,
@@ -29,7 +31,11 @@ const SPEC = {
   "ticks": { "minorRpm": 200, "outer": 432, "majorLen": 58, "minorLen": 22, "majorWidth": 7, "minorWidth": 3.5 },
   "redFrom": 7000,
   "numerals": { "r": 312, "size": 92 },
-  "hub": { "r": 78, "rimWidth": 5 },
+  "hub": { "r": 78, "rimWidth": 5,
+           "cap": { "center": [40, 48, 66], "edge": [12, 14, 22], "seed": 9, "brushPerUnit": 1.0, "supersample": 3,
+                    "brush": 0.18, "fineBrush": 0.08, "sheen": [90, 110, 150], "sheenAmount": 0.25,
+                    "sheenPower": 3, "lightDeg": -40,
+                    "spot": 0.2, "spotColor": [160, 180, 225], "spotSize": 0.45, "spotOffset": 0.4 } },
   "needle": { "length": 420, "baseWidth": 9, "tipWidth": 4, "tail": 28 },
   "label": { "text": "ATLAS", "y": -175, "size": 50, "spacing": 10 },
   "logo": { "cx": 0, "cy": 190, "scale": 200,

@@ -138,11 +138,11 @@ def text_ink_centred(g, f, s, x, y, paint):
     g.drawString(s, x - (b.left() + b.right()) / 2, y - (b.top() + b.bottom()) / 2, f, paint)
 
 
-# ================================================================ static layers (mirror of drawBase / makeFace / drawNeon)
+# ================================================================ static layers (mirror of drawBase / makeSpunDisc / drawNeon)
 
-def make_face(N):
-    """Spun-metal dial face as an RGBA array: blue gradient x (1 + brushing) + sheen, S x S samples per pixel."""
-    F, R = SPEC["face"], SPEC["dial"]["r"]
+def make_spun_disc(N, F, R):
+    """Spun-metal disc (dial face or hub cap) as an RGBA array, S x S samples per pixel:
+    blue gradient x (1 + brushing) + sheen + optional domed highlight (spot) offset towards the light."""
     rand = rng(F["seed"])
     n = math.ceil(R * F["brushPerUnit"]) + 2
     coarse = np.array([rand() * 2 - 1 for _ in range(n)])
@@ -154,13 +154,19 @@ def make_face(N):
         return tab[i] + (tab[i + 1] - tab[i]) * f
 
     S, L = F["supersample"], F["lightDeg"] * DEG
+    spot = F.get("spot", 0)
+    sx0, sy0 = (math.sin(L) * F["spotOffset"] * R, -math.cos(L) * F["spotOffset"] * R) if spot else (0, 0)
     edge, centre, sheen_c = (np.array(F[k], float) for k in ("edge", "center", "sheen"))
+    spot_c = np.array(F["spotColor"], float) if spot else np.zeros(3)
     out = np.zeros((N, N, 4), np.uint8)
     offs = (np.arange(S) + 0.5) / S
-    for y0 in range(0, N, 64):                                   # in strips to keep memory modest
-        py = np.arange(y0, min(N, y0 + 64))
+    lo = max(0, math.floor(N / 2 - (R + 2) * N / 1000) - 1)
+    hi = min(N, math.ceil(N / 2 + (R + 2) * N / 1000) + 1)
+    pxs = np.arange(lo, hi)
+    for y0 in range(lo, hi, 64):                                 # in strips to keep memory modest
+        py = np.arange(y0, min(hi, y0 + 64))
         PY = (py[:, None, None, None] + offs[None, None, :, None] - N / 2) * 1000 / N
-        PX = (np.arange(N)[None, :, None, None] + offs[None, None, None, :] - N / 2) * 1000 / N
+        PX = (pxs[None, :, None, None] + offs[None, None, None, :] - N / 2) * 1000 / N
         X, Y = np.broadcast_arrays(PX, PY)
         r = np.hypot(X, Y)
         inside = r <= R
@@ -168,20 +174,23 @@ def make_face(N):
         th = np.arctan2(X, -Y)
         brush = F["brush"] * sample(coarse, r * F["brushPerUnit"]) + F["fineBrush"] * sample(fine, r * F["brushPerUnit"] * 4)
         sheen = F["sheenAmount"] * np.abs(np.cos(th - L)) ** F["sheenPower"] * (0.3 + 0.7 * u)
+        sp = spot * np.exp(-((X - sx0) ** 2 + (Y - sy0) ** 2) / (F["spotSize"] * R) ** 2) if spot else np.zeros_like(r)
         k = 1 - u * u
-        col = (edge + (centre - edge) * k[..., None]) * (1 + brush[..., None]) + sheen_c * sheen[..., None]
+        col = (edge + (centre - edge) * k[..., None]) * (1 + brush[..., None]) + sheen_c * sheen[..., None] + spot_c * sp[..., None]
         col = np.where(inside[..., None], col, 0)
         cover = inside.sum(axis=(2, 3))
-        acc = col.sum(axis=(2, 3))
-        rgb = np.where(cover[..., None] > 0, acc / np.maximum(cover, 1)[..., None], 0)
-        # skip pixels whose centre lies outside R + 2, as the browser does
-        cx = (np.arange(N) + 0.5 - N / 2) * 1000 / N
+        rgb = np.where(cover[..., None] > 0, col.sum(axis=(2, 3)) / np.maximum(cover, 1)[..., None], 0)
+        cx = (pxs + 0.5 - N / 2) * 1000 / N                       # skip pixels whose centre is outside R + 2
         cy = (py + 0.5 - N / 2) * 1000 / N
         keep = np.hypot(cx[None, :], cy[:, None]) <= R + 2
-        a = np.where(keep, 255 * cover / (S * S), 0)
-        out[py, :, :3] = np.clip(np.rint(np.where(keep[..., None], rgb, 0)), 0, 255)
-        out[py, :, 3] = np.clip(np.rint(a), 0, 255)
+        out[py[0]:py[-1] + 1, lo:hi, :3] = np.clip(np.rint(np.where(keep[..., None], rgb, 0)), 0, 255)
+        out[py[0]:py[-1] + 1, lo:hi, 3] = np.clip(np.rint(np.where(keep, 255 * cover / (S * S), 0)), 0, 255)
     return out
+
+
+def spun_image(N, F, R):
+    return skia.Image.fromarray(make_spun_disc(N, F, R), colorType=skia.kRGBA_8888_ColorType,
+                                alphaType=skia.kUnpremul_AlphaType)
 
 
 def draw_logo(g, col, alpha=1.0, blend=SRC):
@@ -201,6 +210,8 @@ class Renderer:
         self.fonts = Fonts()
         self.base = self._layer(self.draw_base)
         self.neon = self._layer(self.draw_neon)
+        H = SPEC["hub"]
+        self.hub_img = spun_image(size, H["cap"], H["r"] - H["rimWidth"] / 2)
         self.needle_surf = skia.Surface(size, size)
         self.main = skia.Surface(size, size)
 
@@ -231,9 +242,7 @@ class Renderer:
                                               [0, 0.85 / 1.12, (0.85 + 0.55 * 0.27) / 1.12, 1])
         g.drawRect(skia.Rect(-500, -500, 500, 500), skia.Paint(Shader=glow))
         g.drawCircle(0, 0, D["r"] + D["rimWidth"], fill(hexcol("#0b0f18")))
-        face = make_face(self.N)
-        img = skia.Image.fromarray(face, colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kUnpremul_AlphaType)
-        self._blit(g, img)
+        self._blit(g, spun_image(self.N, SPEC["face"], D["r"]))
         g.drawCircle(0, 0, D["r"] + D["rimWidth"] - 1, stroke([120, 160, 255], 2, 0.35))
         self.draw_engraved_logo(g)
 
@@ -300,7 +309,7 @@ class Renderer:
         g.drawRRect(rr, fill(hexcol("#15171c")))
         g.drawRRect(rr, stroke(hexcol("#3a3f4a"), 2))
         g.restore()
-        g.drawCircle(0, 0, H["r"] - H["rimWidth"] / 2, fill([0, 0, 0]))
+        self._blit(g, self.hub_img)                           # spun-metal hub cap
 
     def glow_onto(self, m, img, amount):
         """Neon glow: two blurred copies added, then the sharp layer on top."""

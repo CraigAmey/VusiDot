@@ -71,7 +71,7 @@ function drawBase(g) {
   g.fillStyle = glow; g.fillRect(-500, -500, 1000, 1000);
   // rim: a dark ring with a soft highlight
   g.fillStyle = "#0b0f18"; g.beginPath(); g.arc(0, 0, D.r + D.rimWidth, 0, 2 * Math.PI); g.fill();
-  g.drawImage(makeFace(), -500, -500, 1000, 1000);
+  g.drawImage(makeSpunDisc(SPEC.face, SPEC.dial.r), -500, -500, 1000, 1000);
   drawEngravedLogo(g);
   g.strokeStyle = "rgba(120,160,255,0.35)"; g.lineWidth = 2;
   g.beginPath(); g.arc(0, 0, D.r + D.rimWidth - 1, 0, 2 * Math.PI); g.stroke();
@@ -82,23 +82,26 @@ function rng(seed) {
   return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let r = Math.imul(seed ^ seed >>> 15, 1 | seed);
                  r = r + Math.imul(r ^ r >>> 7, 61 | r) ^ r; return ((r ^ r >>> 14) >>> 0) / 4294967296; };
 }
-/* Spun-metal dial face, computed per pixel:
-   colour = blue gradient (centre -> edge) x (1 + brushing) + sheen.
+/* Spun-metal disc (the dial face, and the hub cap), computed per pixel:
+   colour = blue gradient (centre -> edge) x (1 + brushing) + sheen + domed highlight.
    Brushing: every thin ring of radius gets its own random brightness (two scales, coarse and fine).
    Sheen: concentric brushing reflects light along the direction of the light source and opposite it,
-   giving two soft bright lobes - the same trick as the watch's sunburst, turned 90 degrees. */
-function makeFace() {
-  const F = SPEC.face, R = SPEC.dial.r, rand = rng(F.seed);
+   giving two soft bright lobes - the same trick as the watch's sunburst, turned 90 degrees.
+   Spot (optional): a soft highlight offset towards the light, which makes a disc look domed. */
+function makeSpunDisc(F, R) {
+  const rand = rng(F.seed);
   const n = Math.ceil(R * F.brushPerUnit) + 2, coarse = new Float32Array(n), fine = new Float32Array(n * 4 + 2);
   for (let i = 0; i < n; i++) coarse[i] = rand() * 2 - 1;
   for (let i = 0; i < fine.length; i++) fine[i] = rand() * 2 - 1;
   const sample = (tab, x) => { const i = Math.min(tab.length - 2, Math.floor(x)), f = x - i; return tab[i] + (tab[i + 1] - tab[i]) * f; };
   const c = document.createElement("canvas"); c.width = c.height = N;
   const g = c.getContext("2d"), img = g.createImageData(N, N), d = img.data, L = F.lightDeg * DEG;
+  const spot = F.spot || 0, sx0 = Math.sin(L) * F.spotOffset * R, sy0 = -Math.cos(L) * F.spotOffset * R;
   // Each pixel averages S x S samples: the brushing rings can be finer than a pixel, and sampling
   // them once per pixel would alias into moire bands.
   const S = F.supersample, acc = [0, 0, 0];
-  for (let py = 0; py < N; py++) for (let px = 0; px < N; px++) {
+  const lo = Math.max(0, Math.floor(N / 2 - (R + 2) * N / 1000) - 1), hi = Math.min(N, Math.ceil(N / 2 + (R + 2) * N / 1000) + 1);
+  for (let py = lo; py < hi; py++) for (let px = lo; px < hi; px++) {
     const xc = (px + 0.5 - N / 2) * 1000 / N, yc = (py + 0.5 - N / 2) * 1000 / N;
     if (Math.hypot(xc, yc) > R + 2) continue;
     acc[0] = acc[1] = acc[2] = 0;
@@ -110,8 +113,10 @@ function makeFace() {
       const u = r / R, th = Math.atan2(x, -y);                       // watch-style angle, 0 = up
       const brush = F.brush * sample(coarse, r * F.brushPerUnit) + F.fineBrush * sample(fine, r * F.brushPerUnit * 4);
       const sheen = F.sheenAmount * Math.pow(Math.abs(Math.cos(th - L)), F.sheenPower) * (0.3 + 0.7 * u);
+      const sp = spot ? spot * Math.exp(-((x - sx0) ** 2 + (y - sy0) ** 2) / (F.spotSize * R) ** 2) : 0;
       const k = 1 - u * u;                                           // gradient eases outwards
-      for (let ch = 0; ch < 3; ch++) acc[ch] += (F.edge[ch] + (F.center[ch] - F.edge[ch]) * k) * (1 + brush) + F.sheen[ch] * sheen;
+      for (let ch = 0; ch < 3; ch++)
+        acc[ch] += (F.edge[ch] + (F.center[ch] - F.edge[ch]) * k) * (1 + brush) + F.sheen[ch] * sheen + (spot ? F.spotColor[ch] * sp : 0);
     }
     if (!cover) continue;
     const o = (py * N + px) * 4;
@@ -209,13 +214,13 @@ function drawHub(g, deg) {
   g.fillStyle = "#15171c"; g.strokeStyle = "#3a3f4a"; g.lineWidth = 2;
   g.beginPath(); g.roundRect(-9, H.r - 6, 18, Nd.tail + 6, 6); g.fill(); g.stroke();
   g.restore();
-  g.fillStyle = "#000"; g.beginPath(); g.arc(0, 0, H.r - H.rimWidth / 2, 0, 2 * Math.PI); g.fill();
+  g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.drawImage(hubC, 0, 0); g.restore();   // spun-metal hub cap
 }
 
 /* ---------------- compositing ---------------- */
 const canvas = document.getElementById("stage"), ctx = canvas.getContext("2d");
 const baseC = document.createElement("canvas"), neonC = document.createElement("canvas"), needleC = document.createElement("canvas");
-let N = 0;
+let N = 0, hubC = null;
 const world = g => g.setTransform(N / 1000, 0, 0, N / 1000, N / 2, N / 2);
 function resize(px) {
   N = Math.round(px * (window.devicePixelRatio || 1));
@@ -223,6 +228,7 @@ function resize(px) {
   canvas.style.width = canvas.style.height = px + "px";
   world(baseC.getContext("2d")); drawBase(baseC.getContext("2d"));
   world(neonC.getContext("2d")); drawNeon(neonC.getContext("2d"));
+  hubC = makeSpunDisc(SPEC.hub.cap, SPEC.hub.r - SPEC.hub.rimWidth / 2);
 }
 /* Add a layer with a neon glow: two blurred copies plus the sharp original. */
 function glowOnto(src, amount) {

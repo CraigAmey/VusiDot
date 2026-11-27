@@ -39,6 +39,8 @@ Between keyframes the curve is a cubic Hermite spline, so position and speed are
   a random brightness from a seeded generator, so both renderers make the identical texture), plus a sheen
   where the brushing catches the light. Each pixel averages 3 × 3 samples, because the brushing is finer
   than a pixel at 480 and would otherwise alias into moiré bands.
+- **Hub cap:** the same spun-metal function, darker, with a soft highlight offset towards the light so it
+  looks domed.
 - **Engraved logo:** a dark blue floor, and two edge bands, each made as "the logo minus the logo shifted
   by the wall depth": shifted away from the light for the shadow, towards it for the highlight.
 - **Neon markings:** drawn once on their own layer, then blurred twice and added for the glow; the needle

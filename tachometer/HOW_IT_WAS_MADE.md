@@ -35,9 +35,11 @@ continuously into idle.
 - The 3, 4 and 5 were touching their tick marks. Fonts centre text on an "em-box" with extra room above
   digits, which pushed every numeral outward. They're now centred on their actual shapes.
 - "x1000 RPM" moved to Marina Bay Blue to match ATLAS.
+- The hub was a flat black hole. It now uses the same spun-metal recipe as the dial, in dark gunmetal
+  with a soft domed highlight (toned down after the first try), so the face and hub share one texture function.
 
 ## Things worth looking at in the code
 
 - `rpm_at()`: a Hermite spline in a dozen lines. Compare it with the watch's simpler `smooth()` keyframes.
-- `make_face()`: per-pixel procedural texture with supersampling, vectorised with numpy.
+- `make_spun_disc()`: per-pixel procedural texture with supersampling, vectorised with numpy.
 - `draw_engraved_logo()`: a convincing engraving from three copies of the same shape.
