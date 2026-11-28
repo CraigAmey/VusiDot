@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gold coin – preview</title>
+<style>
+  body { margin: 0; background: #151515; color: #ccc; font: 14px system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+  canvas { width: 480px; height: 480px; background: #000; }
+  .controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .val { display: inline-block; width: 4.5em; font-variant-numeric: tabular-nums; }
+  #debug { font-family: ui-monospace, Menlo, monospace; white-space: pre; color: #9c9; min-height: 1.5em; }
+</style>
+<!-- The shared model (also read by render_coin.py) and the faces' height maps (made by make_relief.py). -->
+<script src="coin_spec.js"></script>
+<script src="coin_reliefs.js"></script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div class="controls">
+  <button id="play">Pause</button>
+  <input type="range" id="scrub" min="0" step="0.005" value="0" style="width:300px">
+  <span class="val" id="tlabel">0.00 s</span>
+  <label>Preview <select id="size"><option>480</option><option>720</option><option>1080</option></select></label>
+  <label><input type="checkbox" id="dbg"> Debug</label>
+</div>
+<div id="debug"></div>
+
+<script>
+"use strict";
+/* Browser renderer for the gold coin in coin_spec.js; render_coin.py mirrors it section by section.
+   World units: 1000 x 1000 centred on (0,0), y down on screen. 3D maths uses x right, y UP, z towards the viewer. */
+const D = SPEC.duration, DEG = Math.PI / 180;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const rgba = (c, a = 1) => `rgba(${c.map(Math.round).join(",")},${clamp(a)})`;
+const norm3 = v => { const l = Math.hypot(...v); return v.map(x => x / l); };
+
+/* =====================================================================
+   TIMELINE – hold the front, half-turn, hold the back, half-turn on round to the front (a full turn per
+   loop, so it's seamless), plus a gentle sway with whole cycles per loop.
+   ===================================================================== */
+function angleAt(t) {
+  const S = SPEC.spin, h = S.hold, u = S.turn;
+  let a;
+  if (t < h) a = 0;
+  else if (t < h + u) a = 180 * smooth((t - h) / u);
+  else if (t < 2 * h + u) a = 180;
+  else a = 180 + 180 * smooth((t - 2 * h - u) / u);
+  return a + S.swayDeg * Math.sin(2 * Math.PI * S.swayCycles * t / D);
+}
+
+/* =====================================================================
+   RELIEF -> NORMALS. Height maps are 16-bit, packed into red (high byte) + green (low byte); blue = frost.
+   ===================================================================== */
+function loadRelief(url) {
+  return new Promise(res => {
+    const img = new Image();
+    img.onload = () => {
+      const n = img.width, c = document.createElement("canvas"); c.width = c.height = n;
+      const g = c.getContext("2d"); g.drawImage(img, 0, 0);
+      const px = g.getImageData(0, 0, n, n).data, h = new Float32Array(n * n), frost = new Float32Array(n * n);
+      for (let i = 0; i < n * n; i++) { h[i] = (px[i * 4] * 256 + px[i * 4 + 1]) / 65535; frost[i] = px[i * 4 + 2] / 255; }
+      res(Object.assign(normals(h, n), { frost }));
+    };
+    img.src = url;
+  });
+}
+/* Surface normal of each texel from the height slopes (relief height and texel size in world units). */
+function normals(h, n) {
+  const C = SPEC.coin, k = C.relief / (2 * C.r / n) / 2, nrm = new Float32Array(n * n * 3);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    const xl = Math.max(0, x - 1), xr = Math.min(n - 1, x + 1), yu = Math.max(0, y - 1), yd = Math.min(n - 1, y + 1);
+    const dx = (h[y * n + xr] - h[y * n + xl]) * k, dy = (h[yd * n + x] - h[yu * n + x]) * k;   // dy: image rows run down
+    const l = Math.hypot(dx, dy, 1), i = (y * n + x) * 3;
+    nrm[i] = -dx / l; nrm[i + 1] = dy / l; nrm[i + 2] = 1 / l;                                 // y up in 3D
+  }
+  return { n, h, nrm };
+}
+
+/* =====================================================================
+   GOLD – diffuse light, a reflection of a simple studio, and a specular highlight.
+   ===================================================================== */
+const L = norm3(SPEC.light), HV = norm3([L[0], L[1], L[2] + 1]);
+/* Brightness of the environment seen in reflection direction (rx, ry, rz). `soft` = the same studio seen in
+   a matte (frosted) surface: everything spread out and softened. */
+function studio(rx, ry, rz, soft) {
+  const S = SPEC.studio;
+  if (soft) {
+    const sky = S.floor + (S.sky - S.floor) * smooth((ry + 0.4) / 1.2);
+    return sky + 0.35 * S.softbox * Math.exp(-(((rx - S.softboxX) / (3 * S.softboxWidth)) ** 2)) + 0.5 * S.front * Math.max(0, rz);
+  }
+  const sky = S.floor + (S.sky - S.floor) * smooth((ry + 0.05) / 0.65) - S.horizon * Math.exp(-(((ry + 0.02) / 0.06) ** 2));
+  return sky + S.softbox * Math.exp(-(((rx - S.softboxX) / S.softboxWidth) ** 2)) * clamp((ry + 0.6) / 0.6)
+       + S.front * Math.max(0, rz) ** 2;                                          // soft fill behind the camera
+}
+/* Gold: a mirror finish (polished field and rim) and a frosted finish (the matte design), blended by frost. */
+const FIN = [["mirror", false], ["frost", true]], TMP = [[0, 0, 0], [0, 0, 0]];
+function shadeGold(nx, ny, nz, h, frost, out) {
+  const G = SPEC.gold;
+  const diff = Math.max(0, nx * L[0] + ny * L[1] + nz * L[2]);
+  const nh = Math.max(0, nx * HV[0] + ny * HV[1] + nz * HV[2]);
+  const rx = 2 * nz * nx, ry = 2 * nz * ny, rz = 2 * nz * nz - 1;                 // reflect the view ray
+  const cav = 1 - G.cavity * (1 - h);                                            // low areas a little darker
+  FIN.forEach(([fin, soft], j) => {
+    const F = G[fin], env = studio(rx, ry, rz, soft), sp = Math.pow(nh, F.shininess) * F.specular;
+    for (let c = 0; c < 3; c++)
+      TMP[j][c] = G.base[c] * (F.ambient + F.diffuse * diff) * cav + G.reflect[c] * env * F.reflection * cav + G.spec[c] * sp;
+  });
+  for (let c = 0; c < 3; c++) out[c] = TMP[0][c] * (1 - frost) + TMP[1][c] * frost;
+}
+/* Smooth (bilinear) sampling of a texture at fractional texel position (fx, fy). */
+function bilin(arr, n, fx, fy, stride, k) {
+  fx = clamp(fx - 0.5, 0, n - 1.001); fy = clamp(fy - 0.5, 0, n - 1.001);
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0, i = (y0 * n + x0) * stride + k, j = i + n * stride;
+  return (arr[i] * (1 - tx) + arr[i + stride] * tx) * (1 - ty) + (arr[j] * (1 - tx) + arr[j + stride] * tx) * ty;
+}
+
+/* =====================================================================
+   COIN – for each pixel: on the visible face (sample its relief), on the edge band (reeded cylinder),
+   or neither. S x S samples per pixel for smooth edges.
+   ===================================================================== */
+function coinGeometry(t) {
+  const C = SPEC.coin, phi = angleAt(t) * DEG, c = Math.cos(phi), s = Math.sin(phi);
+  const front = c >= 0, ce = front ? c : -c, se = front ? s : -s;              // view the back as a front turned 180
+  return { phi, c, s, front, ce, se, a: C.r * ce, xc: C.thickness / 2 * se };
+}
+function sampleCoin(x, y, G, tex, out) {           // returns coverage 0/1, colour in out
+  const C = SPEC.coin, R = C.r, v = y / R;
+  if (Math.abs(v) > 1) return 0;
+  const half = Math.sqrt(1 - v * v);
+  if (G.a > 1e-3) {
+    const u = (x - G.xc) / G.a;
+    if (u * u + v * v <= 1) {                                                     // on the visible face
+      const n = tex.n, fx = (u + 1) / 2 * n, fy = (v + 1) / 2 * n;
+      let nx = bilin(tex.nrm, n, fx, fy, 3, 0), ny = bilin(tex.nrm, n, fx, fy, 3, 1), nz = bilin(tex.nrm, n, fx, fy, 3, 2);
+      const l = Math.hypot(nx, ny, nz); nx /= l; ny /= l; nz /= l;
+      shadeGold(nx * G.ce + nz * G.se, ny, -nx * G.se + nz * G.ce, bilin(tex.h, n, fx, fy, 1, 0), bilin(tex.frost, n, fx, fy, 1, 0), out);   // normal turned with the coin
+      return 1;
+    }
+  }
+  if (Math.abs(x) > Math.abs(G.xc) + G.a * half) return 0;                        // outside the coin altogether
+  // On the edge: a cylinder round the coin's axis. Pick the side of it that faces the viewer.
+  const Y = -v, ue = -(G.s >= 0 ? 1 : -1) * half;
+  const nx = ue * G.c, ny = Y, nz = -ue * G.s;
+  shadeGold(nx, ny, nz, 1, 0, out);
+  const E = SPEC.edge, th = Math.atan2(ue, Y);
+  const k = E.shade * (1 - E.depth * (0.5 + 0.5 * Math.cos(E.ridges * th)));     // reeding
+  out[0] *= k; out[1] *= k; out[2] *= k;
+  return 1;
+}
+
+/* ---------------- compositing ---------------- */
+const canvas = document.getElementById("stage"), ctx = canvas.getContext("2d");
+let N = 0, TEX = null;
+function resize(px) {
+  N = Math.round(px * (window.devicePixelRatio || 1));
+  canvas.width = canvas.height = N; canvas.style.width = canvas.style.height = px + "px";
+}
+function drawBackground(G) {
+  const B = SPEC.background, Sh = SPEC.shadow, C = SPEC.coin, k = N / 1000;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.filter = "none";
+  const g = ctx.createRadialGradient(N / 2, N / 2 + B.glowY * k, 0, N / 2, N / 2 + B.glowY * k, N * 0.75);
+  g.addColorStop(0, rgba(B.centre)); g.addColorStop(1, rgba(B.edge));
+  ctx.fillStyle = g; ctx.fillRect(0, 0, N, N);
+  // soft shadow: the coin's outline, offset and blurred
+  ctx.setTransform(k, 0, 0, k, N / 2, N / 2); ctx.filter = `blur(${Sh.blur * k}px)`;
+  ctx.fillStyle = rgba([0, 0, 0], Sh.alpha); ctx.beginPath();
+  const steps = 90, R = C.r, ax = Math.abs(G.xc);
+  for (let i = 0; i <= steps; i++) { const v = -1 + 2 * i / steps; ctx.lineTo(Sh.dx + ax + G.a * Math.sqrt(1 - v * v) + 0.5, Sh.dy + v * R); }
+  for (let i = steps; i >= 0; i--) { const v = -1 + 2 * i / steps; ctx.lineTo(Sh.dx - ax - G.a * Math.sqrt(1 - v * v) - 0.5, Sh.dy + v * R); }
+  ctx.fill(); ctx.filter = "none"; ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+function render(t) {
+  const G = coinGeometry(t), tex = G.front ? TEX.front : TEX.back, C = SPEC.coin, S = C.supersample;
+  drawBackground(G);
+  // the coin, pixel by pixel within its bounding box
+  const k = N / 1000, halfW = Math.abs(G.xc) + G.a + 2, x0 = Math.max(0, Math.floor(N / 2 - halfW * k)), x1 = Math.min(N, Math.ceil(N / 2 + halfW * k));
+  const y0 = Math.max(0, Math.floor(N / 2 - (C.r + 2) * k)), y1 = Math.min(N, Math.ceil(N / 2 + (C.r + 2) * k));
+  if (x1 <= x0) return G;
+  const img = ctx.getImageData(x0, y0, x1 - x0, y1 - y0), d = img.data, col = [0, 0, 0], acc = [0, 0, 0];
+  for (let py = y0; py < y1; py++) for (let px = x0; px < x1; px++) {
+    let cover = 0; acc[0] = acc[1] = acc[2] = 0;
+    for (let sy = 0; sy < S; sy++) for (let sx = 0; sx < S; sx++) {
+      const x = (px + (sx + 0.5) / S - N / 2) / k, y = (py + (sy + 0.5) / S - N / 2) / k;
+      if (sampleCoin(x, y, G, tex, col)) { cover++; acc[0] += col[0]; acc[1] += col[1]; acc[2] += col[2]; }
+    }
+    if (!cover) continue;
+    const o = ((py - y0) * (x1 - x0) + (px - x0)) * 4, a = cover / (S * S);
+    for (let c = 0; c < 3; c++) d[o + c] = d[o + c] * (1 - a) + clamp(acc[c] / cover, 0, 255) * a;
+  }
+  ctx.putImageData(img, x0, y0);
+  return G;
+}
+
+/* ---------------- playback / UI ---------------- */
+const $ = id => document.getElementById(id);
+let playing = true, t = 0, last = performance.now();
+$("scrub").max = D;
+resize(480);
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (playing) t = (t + dt) % D;
+  const G = render(t);
+  $("scrub").value = t; $("tlabel").textContent = t.toFixed(2) + " s";
+  $("debug").textContent = $("dbg").checked ? `angle ${(G.phi / DEG).toFixed(1)}°   showing ${G.front ? "front (Vusi)" : "back (Ploutos)"}` : "";
+  requestAnimationFrame(tick);
+}
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; };
+$("scrub").oninput = e => { t = +e.target.value; playing = false; $("play").textContent = "Play"; };
+$("size").onchange = e => resize(+e.target.value);
+Promise.all([loadRelief(RELIEFS.front), loadRelief(RELIEFS.back)]).then(([f, b]) => { TEX = { front: f, back: b }; requestAnimationFrame(tick); });
+</script>
+</body>
+</html>
