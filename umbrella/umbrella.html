@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Neon umbrella storm – preview</title>
+<style>
+  body { margin: 0; background: #151515; color: #ccc; font: 14px system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+  canvas { width: 480px; height: 480px; background: #000; }
+  .controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .val { display: inline-block; width: 4.5em; font-variant-numeric: tabular-nums; }
+  #debug { font-family: ui-monospace, Menlo, monospace; white-space: pre; color: #9c9; min-height: 1.5em; }
+</style>
+<!-- The shared model of the animation (also read by render_umbrella.py). -->
+<script src="umbrella_spec.js"></script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div class="controls">
+  <button id="play">Pause</button>
+  <input type="range" id="scrub" min="0" step="0.005" value="0" style="width:300px">
+  <span class="val" id="tlabel">0.00 s</span>
+  <label>Preview <select id="size"><option>480</option><option>720</option><option>1080</option></select></label>
+  <label><input type="checkbox" id="dbg"> Debug</label>
+</div>
+<div id="debug"></div>
+
+<script>
+"use strict";
+/* Browser renderer for the neon umbrella storm in umbrella_spec.js; render_umbrella.py mirrors it section by
+   section. World units: 1000 x 1000 centred on (0,0), y down. Everything is a function of time, and every
+   repeating thing repeats a whole number of times per loop, so the 15 s loop is seamless. */
+const D = SPEC.duration;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const lerp = (a, b, f) => a + (b - a) * f;
+const mod = (a, n) => ((a % n) + n) % n;
+const rgba = (c, a = 1) => `rgba(${c.map(Math.round).join(",")},${clamp(a)})`;
+const prog = (t, [a, b]) => clamp((t - a) / (b - a));
+function rng(seed) {                                    // mulberry32: same sequence in both renderers
+  return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let r = Math.imul(seed ^ seed >>> 15, 1 | seed);
+                 r = r + Math.imul(r ^ r >>> 7, 61 | r) ^ r; return ((r ^ r >>> 14) >>> 0) / 4294967296; };
+}
+
+/* =====================================================================
+   TIMELINE
+   ===================================================================== */
+/* Storm intensity: light at the loop ends, full in the middle. */
+function storm(t) {
+  const S = SPEC.storm;
+  return S.light + (1 - S.light) * (smooth(prog(t, S.rampUp)) - smooth(prog(t, S.rampDown)));
+}
+/* Lightning: a bright flash and a weaker second flicker, the way real strokes re-strike. */
+function flashOf(ev, t) {
+  const tau = mod(t - ev[0], D);
+  if (tau > 1.2) return 0;
+  const f = Math.exp(-tau / 0.09) + (tau > 0.16 ? 0.7 * Math.exp(-(tau - 0.16) / 0.12) : 0);
+  return Math.min(1, ev[2] * f);
+}
+function totalFlash(t) { return Math.min(1, SPEC.lightning.events.reduce((s, ev) => s + flashOf(ev, t), 0)); }
+/* Neon brightness: a little flicker (sines with whole numbers of cycles per loop) that grows with the storm,
+   plus a few brief brown-outs. */
+function neonLevel(t) {
+  const F = SPEC.flicker, w = 2 * Math.PI * t / D;
+  let b = 1 - F.amount * storm(t) * (0.5 * Math.sin(23 * w) + 0.3 * Math.sin(61 * w + 1) + 0.2 * Math.sin(137 * w + 2));
+  for (const [td, len, depth] of F.dips) { const u = t - td; if (u >= 0 && u < len) b -= depth * Math.sin(Math.PI * u / len); }
+  return clamp(b, 0, 1.2);
+}
+
+/* =====================================================================
+   GEOMETRY
+   ===================================================================== */
+const U = SPEC.umbrella, RY = U.canopyY - U.top;
+/* Height of the canopy's top surface above x (y is down). */
+const canopyTopY = x => U.canopyY - RY * Math.sqrt(Math.max(0, 1 - (x / U.halfWidth) ** 2));
+/* The umbrella as one path: canopy, ribs, scallops, pole and finial. */
+function umbrellaPath(g) {
+  g.beginPath();
+  g.ellipse(0, U.canopyY, U.halfWidth, RY, 0, Math.PI, 2 * Math.PI);                 // canopy
+  g.moveTo(-U.ribHalfWidth, U.canopyY);
+  g.ellipse(0, U.canopyY, U.ribHalfWidth, RY, 0, Math.PI, 2 * Math.PI);              // ribs
+  const xs = U.tipsX;
+  for (let i = 0; i + 1 < xs.length; i++) {                                          // scallops
+    g.moveTo(xs[i], U.canopyY);
+    g.quadraticCurveTo((xs[i] + xs[i + 1]) / 2, U.canopyY - 2 * U.scallopRise, xs[i + 1], U.canopyY);
+  }
+  g.moveTo(0, U.canopyY); g.lineTo(0, U.poleBottom);                                 // pole
+  g.moveTo(0, U.top); g.lineTo(0, U.top - U.finial);                                 // finial
+}
+
+/* Rain: each drop has a column, a phase, a length and a whole number of falls per loop. Drops whose path
+   meets the canopy stop there (and splash), which leaves the dry zone under the umbrella. */
+function buildRain() {
+  const R = SPEC.rain, rand = rng(R.seed), span = R.bottom - R.top, drops = [];
+  for (let i = 0; i < R.count; i++) {
+    const d = { x0: rand() * 1300 - 650, phase: rand(), len: lerp(R.length[0], R.length[1], rand()),
+                cycles: R.cycles[0] + Math.floor(rand() * (R.cycles[1] - R.cycles[0] + 1)),
+                alpha: lerp(R.alpha[0], R.alpha[1], rand()), width: lerp(R.width[0], R.width[1], rand()),
+                thr: rand(), yStop: null, xStop: 0 };
+    d.speed = d.cycles * span / D;
+    for (let y = R.top; y <= U.canopyY; y += 2) {                 // first point of the path on the canopy
+      const x = d.x0 + R.slant * y;
+      if (Math.abs(x) <= U.halfWidth && y >= canopyTopY(x)) { d.yStop = y; d.xStop = x; break; }
+    }
+    drops.push(d);
+  }
+  return drops;
+}
+/* Drips: [start time, tip, colour, size]; more of them start while the rain is heavy. */
+function buildDrips() {
+  const P = SPEC.drips, rand = rng(P.seed), ev = [];
+  while (ev.length < P.count) {
+    const t0 = rand() * D;
+    if (rand() < 0.2 + 0.8 * storm(t0))
+      ev.push({ t0, tip: P.tips[Math.floor(rand() * P.tips.length)], col: Math.floor(rand() * P.colors.length),
+                size: lerp(P.size[0], P.size[1], rand()) });
+  }
+  return ev;
+}
+/* Lightning bolt: midpoint displacement (each segment's midpoint pushed sideways at random), plus branches. */
+function boltPoints(rand, x0, y0, x1, y1, depth, rough) {
+  let pts = [[x0, y0], [x1, y1]];
+  for (let d = 0; d < depth; d++) {
+    const out = [pts[0]];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const [ax, ay] = pts[i], [bx, by] = pts[i + 1], len = Math.hypot(bx - ax, by - ay);
+      const off = (rand() * 2 - 1) * rough * len;
+      out.push([(ax + bx) / 2 - (by - ay) / len * off, (ay + by) / 2 + (bx - ax) / len * off], pts[i + 1]);
+    }
+    pts = out;
+  }
+  return pts;
+}
+function buildBolts() {
+  const L = SPEC.lightning;
+  return L.events.map((ev, k) => {
+    if (ev[1] === null) return null;                    // sheet lightning: a flash, no bolt
+    const rand = rng(L.seed + k), x = ev[1];
+    const main = boltPoints(rand, x + (rand() - 0.5) * 60, -560, x + (rand() - 0.5) * 160, 180, 7, 0.22);
+    const branches = [];
+    for (let b = 0; b < 3; b++) {
+      const p = main[Math.floor(lerp(0.15, 0.6, rand()) * main.length)];
+      const ang = (rand() < 0.5 ? -1 : 1) * lerp(25, 55, rand()) * Math.PI / 180, len = lerp(110, 220, rand());
+      branches.push(boltPoints(rand, p[0], p[1], p[0] + Math.sin(ang) * len, p[1] + Math.cos(ang) * len, 5, 0.25));
+    }
+    return { main, branches };
+  });
+}
+
+/* =====================================================================
+   LEATHER – value noise from a seeded table, summed into grain and creases, then shaded as a bumpy surface.
+   ===================================================================== */
+function makeNoise(seed) {
+  const rand = rng(seed), T = new Float32Array(256 * 256);
+  for (let i = 0; i < T.length; i++) T[i] = rand() * 2 - 1;
+  const fade = f => f * f * (3 - 2 * f);
+  return (x, y) => {
+    const xi = Math.floor(x), yi = Math.floor(y), fx = fade(x - xi), fy = fade(y - yi);
+    const a = T[((yi & 255) << 8) | (xi & 255)], b = T[((yi & 255) << 8) | ((xi + 1) & 255)];
+    const c = T[(((yi + 1) & 255) << 8) | (xi & 255)], d = T[(((yi + 1) & 255) << 8) | ((xi + 1) & 255)];
+    return lerp(lerp(a, b, fx), lerp(c, d, fx), fy);
+  };
+}
+function leatherHeight(noise, x, y) {
+  const L = SPEC.leather;
+  let grain = 0, amp = 1, f = L.grain;
+  for (let o = 0; o < L.octaves; o++) { grain += amp * noise(x * f + o * 31.7, y * f + o * 17.3); amp *= 0.5; f *= 2; }
+  const n = noise(x * L.crease + 101.3, y * L.crease + 53.1) + 0.5 * noise(x * L.crease * 2.3 + 7.7, y * L.crease * 2.3 + 3.3);
+  const ridge = Math.max(0, 1 - Math.abs(n) / L.creaseWidth) ** 2;   // thin lines where the slow noise crosses zero
+  return L.grainDepth * grain - L.creaseDepth * ridge;
+}
+/* Two images of the same surface: in its normal dim light, and fully lit (shown during lightning). */
+function makeLeather() {
+  const L = SPEC.leather, noise = makeNoise(L.seed), e = 1.5, la = L.lightDeg * Math.PI / 180;
+  const lx = Math.sin(la), ly = -Math.cos(la);
+  const mk = () => { const c = document.createElement("canvas"); c.width = c.height = N; return c; };
+  const base = mk(), lit = mk(), bi = base.getContext("2d").createImageData(N, N), li = lit.getContext("2d").createImageData(N, N);
+  for (let py = 0; py < N; py++) for (let px = 0; px < N; px++) {
+    const x = (px + 0.5 - N / 2) * 1000 / N, y = (py + 0.5 - N / 2) * 1000 / N;
+    const dx = (leatherHeight(noise, x + e, y) - leatherHeight(noise, x - e, y)) / (2 * e);
+    const dy = (leatherHeight(noise, x, y + e) - leatherHeight(noise, x, y - e)) / (2 * e);
+    const shade = clamp(1 - L.bump * (dx * lx + dy * ly), 0.2, 2.2);           // slopes facing the light are brighter
+    const mottle = 0.85 + 0.3 * noise(x * L.mottle + 211, y * L.mottle + 97);
+    const vig = 1 - L.vignette * clamp(Math.hypot(x, y) / 700) ** 2;
+    const o = (py * N + px) * 4;
+    for (let ch = 0; ch < 3; ch++) {
+      bi.data[o + ch] = L.base[ch] * shade * mottle * vig;
+      li.data[o + ch] = L.lit[ch] * shade * mottle * (0.6 + 0.4 * vig);
+    }
+    bi.data[o + 3] = li.data[o + 3] = 255;
+  }
+  base.getContext("2d").putImageData(bi, 0, 0); lit.getContext("2d").putImageData(li, 0, 0);
+  return { base, lit };
+}
+
+/* =====================================================================
+   DRAWING
+   ===================================================================== */
+function drawNeon(g) {                                  // the umbrella tubes at full brightness
+  const Nn = SPEC.neon, grad = g.createLinearGradient(0, U.top - U.finial, 0, U.poleBottom);
+  grad.addColorStop(0, rgba(Nn.top)); grad.addColorStop((U.canopyY - U.top + U.finial) / (U.poleBottom - U.top + U.finial), rgba(Nn.mid));
+  grad.addColorStop(1, rgba(Nn.bottom));
+  g.lineCap = "round"; g.lineJoin = "round";
+  umbrellaPath(g); g.strokeStyle = grad; g.lineWidth = U.tube; g.stroke();
+  umbrellaPath(g); g.strokeStyle = rgba(Nn.core, Nn.coreAlpha); g.lineWidth = U.core; g.stroke();
+}
+function drawRain(g, t, flash) {
+  const R = SPEC.rain, s = storm(t), span = R.bottom - R.top;
+  g.lineCap = "round";
+  for (const d of RAIN) {
+    const vis = clamp((s - d.thr) / 0.06);
+    if (vis <= 0) continue;
+    const head = R.top + mod(d.phase * span + t * d.speed, span), tail = head - d.len;
+    const a = d.alpha * vis * (1 + 1.5 * flash);
+    let h2 = head;
+    if (d.yStop !== null) {
+      if (head >= d.yStop) {                                // splash while the head is just past the canopy
+        const k = (head - d.yStop) / (d.speed * R.splashTime);
+        if (k < 1) drawSplash(g, d.xStop, d.yStop, k, a);
+        if (tail >= d.yStop) continue;
+        h2 = d.yStop;
+      }
+    }
+    g.strokeStyle = rgba(R.color, a); g.lineWidth = d.width;
+    g.beginPath(); g.moveTo(d.x0 + R.slant * tail, tail); g.lineTo(d.x0 + R.slant * h2, h2); g.stroke();
+  }
+}
+function drawSplash(g, x, y, k, a) {
+  const S = SPEC.rain.splashSize * (0.4 + k);
+  g.strokeStyle = rgba(SPEC.rain.color, (1 - k) * 0.9 * a); g.lineWidth = 1.4;
+  for (const ang of [-70, -30, 30, 70]) {
+    const r = ang * Math.PI / 180;
+    g.beginPath(); g.moveTo(x + Math.sin(r) * S * 0.3, y - Math.cos(r) * S * 0.3); g.lineTo(x + Math.sin(r) * S, y - Math.cos(r) * S); g.stroke();
+  }
+}
+/* A teardrop: round bottom, pointed top. */
+function teardrop(g, x, y, r) {
+  g.beginPath(); g.moveTo(x, y - 2.2 * r);
+  g.quadraticCurveTo(x + 1.05 * r, y - 0.9 * r, x + r, y);
+  g.arc(x, y, r, 0, Math.PI);
+  g.quadraticCurveTo(x - 1.05 * r, y - 0.9 * r, x, y - 2.2 * r);
+  g.closePath();
+}
+function drawDrips(g, t) {
+  const P = SPEC.drips;
+  for (const ev of DRIPS) {
+    const tau = mod(t - ev.t0, D), x = U.tipsX[ev.tip], col = P.colors[ev.col];
+    let r, y;
+    if (tau < P.form) { r = ev.size * smooth(tau / P.form); y = P.tipY + r * 1.3; }        // swelling at the tip
+    else { r = ev.size; y = P.tipY + r * 1.3 + 0.5 * P.gravity * (tau - P.form) ** 2; }   // falling
+    if (r < 0.5 || y > 560) continue;
+    teardrop(g, x, y, r); g.fillStyle = rgba(col, 0.9); g.fill();
+    g.fillStyle = rgba([255, 255, 255], 0.7); g.beginPath(); g.arc(x - r * 0.35, y - r * 0.2, r * 0.25, 0, 2 * Math.PI); g.fill();
+  }
+}
+function drawBolts(g, t) {
+  const L = SPEC.lightning;
+  L.events.forEach((ev, k) => {
+    const f = flashOf(ev, t), b = BOLTS[k];
+    if (!b || f < 0.03) return;
+    g.lineCap = "round"; g.lineJoin = "round"; g.strokeStyle = rgba(L.color, f);
+    for (const [pts, w] of [[b.main, 4], ...b.branches.map(p => [p, 2])]) {
+      g.lineWidth = w; g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.stroke();
+    }
+  });
+}
+
+/* ---------------- compositing ---------------- */
+const canvas = document.getElementById("stage"), ctx = canvas.getContext("2d");
+const neonC = document.createElement("canvas"), fxC = document.createElement("canvas");
+let N = 0, LEATHER = null;
+const RAIN = buildRain(), DRIPS = buildDrips(), BOLTS = buildBolts();
+const world = g => g.setTransform(N / 1000, 0, 0, N / 1000, N / 2, N / 2);
+function resize(px) {
+  N = Math.round(px * (window.devicePixelRatio || 1));
+  for (const c of [canvas, neonC, fxC]) c.width = c.height = N;
+  canvas.style.width = canvas.style.height = px + "px";
+  const ng = neonC.getContext("2d"); world(ng); drawNeon(ng);
+  LEATHER = makeLeather();
+}
+function add(img, alpha, blur = 0) {                   // additive blend, optionally blurred
+  ctx.globalCompositeOperation = "lighter"; ctx.globalAlpha = clamp(alpha, 0, 1);
+  ctx.filter = blur ? `blur(${blur * N / 1000}px)` : "none";
+  ctx.drawImage(img, 0, 0);
+  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = 1; ctx.filter = "none";
+}
+function render(t) {
+  const Nn = SPEC.neon, b = neonLevel(t), flash = totalFlash(t), fx = fxC.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(LEATHER.base, 0, 0);
+  add(neonC, Nn.wallAmount * b, Nn.wallBlur);                                   // neon light spilling on the wall
+  add(LEATHER.lit, flash * SPEC.lightning.flashLit);                            // lightning lights the leather
+  ctx.globalCompositeOperation = "lighter";
+  ctx.fillStyle = rgba(SPEC.leather.lit, flash * SPEC.lightning.flashTint); ctx.fillRect(0, 0, N, N);
+  ctx.globalCompositeOperation = "source-over";
+  // lightning bolts (behind the umbrella), with glow
+  fx.setTransform(1, 0, 0, 1, 0, 0); fx.clearRect(0, 0, N, N); world(fx); drawBolts(fx, t);
+  add(fxC, 1, 10); add(fxC, 1, 3); add(fxC, 1);
+  world(ctx); drawRain(ctx, t, flash); ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // the neon umbrella
+  add(neonC, Nn.glowAmount * b, Nn.glowFar); add(neonC, Nn.glowAmount * b, Nn.glowNear);
+  ctx.globalAlpha = clamp(b); ctx.drawImage(neonC, 0, 0); ctx.globalAlpha = 1;      // sharp tube on top, not added, so colours stay saturated
+  // drips, glowing in their own colours
+  fx.setTransform(1, 0, 0, 1, 0, 0); fx.clearRect(0, 0, N, N); world(fx); drawDrips(fx, t);
+  add(fxC, 0.8, 8); ctx.drawImage(fxC, 0, 0);
+  return { storm: storm(t), flash, neon: b };
+}
+
+/* ---------------- playback / UI ---------------- */
+const $ = id => document.getElementById(id);
+let playing = true, t = 0, last = performance.now();
+$("scrub").max = D;
+resize(480);
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (playing) t = (t + dt) % D;
+  const s = render(t);
+  $("scrub").value = t; $("tlabel").textContent = t.toFixed(2) + " s";
+  $("debug").textContent = $("dbg").checked ? `storm ${s.storm.toFixed(2)}   flash ${s.flash.toFixed(2)}   neon ${s.neon.toFixed(2)}` : "";
+  requestAnimationFrame(tick);
+}
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; };
+$("scrub").oninput = e => { t = +e.target.value; playing = false; $("play").textContent = "Play"; };
+$("size").onchange = e => resize(+e.target.value);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

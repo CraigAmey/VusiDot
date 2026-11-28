@@ -14,11 +14,12 @@ decision was made.
 | <img src="visualizer/preview.jpg" width="200"> | [**visualizer**](visualizer/) | A radial music visualizer that writes its own soundtrack: synthesised EDM, analysed into frequency bands and drawn as glowing bars around a carbon-fibre medallion. Seamless 10 s loop, with sound. |
 | <img src="radar/preview.jpg" width="200"> | [**radar**](radar/) | A green phosphor radar: the beam sweeps, echoes flare and fade, and the Vusi Dot logo appears as a contact with ping rings. Drawn entirely in code. Seamless 4 s loop. |
 | <img src="tachometer/preview.jpg" width="200"> | [**tachometer**](tachometer/) | A 0–8000 rpm tach with a spun-metal dial and an engraved logo. The needle blips to 6000, 7000 and 8000 and glides back to idle. Seamless 10 s loop. |
+| <img src="umbrella/preview.jpg" width="200"> | [**umbrella**](umbrella/) | A neon umbrella on dark leather: rain builds into a lightning storm, neon drips fall from the scallops, then it eases off. Seamless 15 s loop. |
 | <img src="snowtree/preview.jpg" width="200"> | [**snowtree**](snowtree/) | A Christmas tree made of snowflake crystals with LED-coloured ornaments. It winds up to 2.6 rev/s and bursts into a flurry of snowflakes, lighting up the sky, then drops back to a gentle spin. 15 s loop. |
 
 ## How the projects are built
 
-The watch, radar, tachometer and snowflake tree follow the same pattern (the visualizer is a single Python script that also
+The watch, radar, tachometer, umbrella and snowflake tree follow the same pattern (the visualizer is a single Python script that also
 generates its audio):
 
 - **`*_spec.js`: the model.** Every dimension, colour and timing lives in one file, shared by both renderers.
