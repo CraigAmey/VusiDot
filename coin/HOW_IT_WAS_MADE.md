@@ -34,6 +34,10 @@ Adding a soft fill light behind the camera fixed that.
 The video renderer takes its time: twice the relief resolution, smooth sampling and 9 samples per pixel.
 Both share the same model and the same shading code, so what you tune in the preview is what the video shows.
 
+**Later fix:** the temple sat a little low, its base running into the dotted border at the corners. Moving
+the icon's anchor point (`ICON_CENTRE_PX` in `make_relief.py`) raised it about 9% of the face radius and
+re-centred it on the coin.
+
 ## Things worth looking at in the code
 
 - `make_relief.py`: two different ways to make relief, from geometry and from a picture.

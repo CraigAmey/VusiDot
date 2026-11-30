@@ -11,6 +11,7 @@ Examples
   python render_umbrella.py --size 1080              1080x1080        -> umbrella_1080.mp4
   python render_umbrella.py --frame 8.42 --size 1080 one PNG at t = 8.42 s (first lightning bolt)
   python render_umbrella.py --frame 8.42 --debug     same, with storm / flash / neon levels printed on it
+  python render_umbrella.py --frame 10.95 --size 1080 --cover   the cover still: full bolt, flash held low
 
 Needs: skia-python, numpy, and ffmpeg on the PATH (for video).
 """
@@ -442,9 +443,19 @@ def main():
     ap.add_argument("--out", help="output file (default umbrella_<size>.mp4, or .png with --frame)")
     ap.add_argument("--frame", type=float, help="render one PNG at this time in seconds instead of a video")
     ap.add_argument("--debug", action="store_true", help="print the storm / flash / neon levels on the image")
+    ap.add_argument("--cover", nargs="?", const=0.2, type=float, metavar="FLASH",
+                    help="still only: draw bolts at full strength but scale the wall flash by FLASH (default 0.2), "
+                         "so the frame shows forked lightning without the washed-out flash")
     ap.add_argument("--crf", type=int, default=16, help="x264 quality, lower = better (default 16)")
     a = ap.parse_args()
     SPEC = load_spec(a.spec)
+    if a.cover is not None:
+        # In the animation a bolt's brightness and the wall flash rise and fall together, so no single frame
+        # has a strong bolt without the washout. For a cover still, decouple them.
+        global flash_of, total_flash
+        orig = flash_of
+        flash_of = lambda ev, t: 1.0 if ev[1] is not None and orig(ev, t) >= 0.03 else 0.0
+        total_flash = lambda t: a.cover * min(1.0, sum(orig(ev, t) for ev in SPEC["lightning"]["events"]))
     r = Renderer(a.size)
 
     if a.frame is not None:

@@ -37,6 +37,13 @@ continuously into idle.
 - "x1000 RPM" moved to Marina Bay Blue to match ATLAS.
 - The hub was a flat black hole. It now uses the same spun-metal recipe as the dial, in dark gunmetal
   with a soft domed highlight (toned down after the first try), so the face and hub share one texture function.
+- A later round added an **edge-light**, a nod to gauges lit from behind the face: a pale blue-white
+  glow, brightest at the rim and fading evenly inwards. The first try was a thin white line; Craig wanted
+  "a light source hidden behind the face", so it became a wide radial gradient, then narrowed to two
+  thirds of that width so it ends partway along the major ticks.
+- ATLAS, x1000 and RPM stopped glowing like the numerals. They're **printed** on the face instead: shaded
+  lighter at the top and darker at the bottom as if lit from above, with just a faint halo. That makes
+  them read as a different kind of marking from the backlit numerals and ticks.
 
 ## Things worth looking at in the code
 

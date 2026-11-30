@@ -50,7 +50,7 @@ LOGO_BEVEL = 0.035                                      # bevel width, face radi
 # Ploutos icon placement: the temple (x 215..1030 px of the 1254 px icon) spans this many face radii
 ICON_TEMPLE_PX = (215, 1030)
 ICON_WIDTH = 1.30
-ICON_CENTRE_PX = (622, 645)
+ICON_CENTRE_PX = (622, 702)
 MEDALLION_PX, MEDALLION_R_PX = (625, 445), 132
 
 

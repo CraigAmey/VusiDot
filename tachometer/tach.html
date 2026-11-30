@@ -72,6 +72,13 @@ function drawBase(g) {
   // rim: a dark ring with a soft highlight
   g.fillStyle = "#0b0f18"; g.beginPath(); g.arc(0, 0, D.r + D.rimWidth, 0, 2 * Math.PI); g.fill();
   g.drawImage(makeSpunDisc(SPEC.face, SPEC.dial.r), -500, -500, 1000, 1000);
+  const R = SPEC.innerRim;
+  if (R) {                                                  // edge-light: hidden lamp behind the face, bright at the rim
+    const n = 16, eg = g.createRadialGradient(0, 0, R.rInner, 0, 0, R.rOuter);
+    for (let i = 0; i <= n; i++) eg.addColorStop(i / n, rgba(R.color, R.alpha * Math.pow(i / n, R.power)));
+    g.fillStyle = eg; g.beginPath(); g.arc(0, 0, R.rOuter, 0, 2 * Math.PI); g.fill();
+  }
+  drawPrintedLabels(g);
   drawEngravedLogo(g);
   g.strokeStyle = "rgba(120,160,255,0.35)"; g.lineWidth = 2;
   g.beginPath(); g.arc(0, 0, D.r + D.rimWidth - 1, 0, 2 * Math.PI); g.stroke();
@@ -147,15 +154,27 @@ function drawNeon(g) {
     g.fillText(String(k), x - cx, y + cy);
   }
   g.textAlign = "center"; g.textBaseline = "middle";
-  // Units, name and logo
-  const U = SPEC.units, L = SPEC.label;
-  g.fillStyle = rgba(C.label);                              // units in the same Marina Bay Blue as the name
-  g.font = `italic 700 ${U.smallSize}px ${FONT}`; g.fillText(U.small, 0, U.smallY);
-  g.font = `700 ${U.bigSize}px ${FONT}`; spaced(g, U.big, 0, U.bigY, 6);
-  g.fillStyle = rgba(C.label); g.font = `600 ${L.size}px ${FONT}`; spaced(g, L.text, 0, L.y, L.spacing);
   // hub rim (the black hub itself is drawn over the needle each frame)
   g.strokeStyle = rgba(C.blue); g.lineWidth = SPEC.hub.rimWidth;
   g.beginPath(); g.arc(0, 0, SPEC.hub.r, 0, 2 * Math.PI); g.stroke();
+}
+/* ATLAS, x1000 and RPM are printed on the face, not backlit: a faint glow, and shaded lighter at the top and darker
+   at the bottom as if lit from above. */
+function drawPrintedLabels(g) {
+  const U = SPEC.units, L = SPEC.label, P = SPEC.printed, k = N / 1000;
+  g.textAlign = "center"; g.textBaseline = "middle";
+  const shade = (y, size) => {
+    const lg = g.createLinearGradient(0, y - size * 0.5, 0, y + size * 0.5);
+    lg.addColorStop(0, rgba(P.top)); lg.addColorStop(1, rgba(P.bottom)); return lg;
+  };
+  for (const pass of ["glow", "shade"]) {
+    const style = (y, size) => pass === "glow" ? rgba(SPEC.colors.label, P.glowAlpha) : shade(y, size);
+    g.filter = pass === "glow" ? `blur(${P.glow * k}px)` : "none";
+    g.fillStyle = style(U.smallY, U.smallSize); g.font = `italic 700 ${U.smallSize}px ${FONT}`; g.fillText(U.small, 0, U.smallY);
+    g.fillStyle = style(U.bigY, U.bigSize); g.font = `700 ${U.bigSize}px ${FONT}`; spaced(g, U.big, 0, U.bigY, 6);
+    g.fillStyle = style(L.y, L.size); g.font = `700 ${L.size}px ${FONT}`; spaced(g, L.text, 0, L.y, L.spacing);
+  }
+  g.filter = "none";
 }
 /* Centred text with letter spacing (canvas has no portable letter-spacing). */
 function spaced(g, s, x, y, sp) {

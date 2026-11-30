@@ -244,7 +244,34 @@ class Renderer:
         g.drawCircle(0, 0, D["r"] + D["rimWidth"], fill(hexcol("#0b0f18")))
         self._blit(g, spun_image(self.N, SPEC["face"], D["r"]))
         g.drawCircle(0, 0, D["r"] + D["rimWidth"] - 1, stroke([120, 160, 255], 2, 0.35))
+        R = SPEC.get("innerRim")
+        if R:                                                    # edge-light: hidden lamp behind the face, bright at the rim
+            n, f0 = 16, R["rInner"] / R["rOuter"]
+            pos = [f0 + (1 - f0) * i / n for i in range(n + 1)]
+            cols = [color(R["color"], R["alpha"] * (i / n) ** R["power"]) for i in range(n + 1)]
+            sh = skia.GradientShader.MakeRadial(skia.Point(0, 0), R["rOuter"], [color(R["color"], 0)] + cols, [0] + pos)
+            g.drawCircle(0, 0, R["rOuter"], skia.Paint(AntiAlias=True, Shader=sh))
+        self.draw_printed_labels(g)
         self.draw_engraved_logo(g)
+
+    def draw_printed_labels(self, g):
+        """ATLAS, x1000 and RPM are printed on the face, not backlit: no glow, and shaded lighter at the top
+        and darker at the bottom as if lit from above."""
+        U, L, P = SPEC["units"], SPEC["label"], SPEC["printed"]
+
+        def paint(y, size):
+            p = fill([255, 255, 255])
+            p.setShader(skia.GradientShader.MakeLinear([skia.Point(0, y - size * 0.5), skia.Point(0, y + size * 0.5)],
+                                                       [color(P["top"]), color(P["bottom"])]))
+            return p
+        def glow(y, size):                                      # a faint halo, much softer than the backlit numerals
+            p = fill(SPEC["colors"]["label"], P["glowAlpha"])
+            p.setMaskFilter(skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, P["glow"]))
+            return p
+        for mk in (glow, paint):
+            text_middle(g, self.fonts.font(700, U["smallSize"], italic=True), U["small"], 0, U["smallY"], mk(U["smallY"], U["smallSize"]))
+            text_middle(g, self.fonts.font(700, U["bigSize"]), U["big"], 0, U["bigY"], mk(U["bigY"], U["bigSize"]), 6)
+            text_middle(g, self.fonts.font(700, L["size"]), L["text"], 0, L["y"], mk(L["y"], L["size"]), L["spacing"])
 
     def draw_engraved_logo(self, g):
         """Logo sunk into the dial: floor, then 'logo minus shifted logo' bands for the shadow and highlight."""
@@ -284,10 +311,6 @@ class Renderer:
             x, y = pt(rpm_to_deg(k * 1000), Nm["r"])
             text_ink_centred(g, f, str(k), x, y, fill(C["red"] if k * 1000 >= SPEC["redFrom"] else C["blue"]))
             k += 1
-        U, L = SPEC["units"], SPEC["label"]
-        text_middle(g, self.fonts.font(700, U["smallSize"], italic=True), U["small"], 0, U["smallY"], fill(C["label"]))
-        text_middle(g, self.fonts.font(700, U["bigSize"]), U["big"], 0, U["bigY"], fill(C["label"]), 6)
-        text_middle(g, self.fonts.font(700, L["size"]), L["text"], 0, L["y"], fill(C["label"]), L["spacing"])
         g.drawCircle(0, 0, SPEC["hub"]["r"], stroke(C["blue"], SPEC["hub"]["rimWidth"]))
 
     # -------- per frame (mirror of drawNeedle / drawHub)

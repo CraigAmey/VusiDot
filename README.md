@@ -16,11 +16,15 @@ decision was made.
 | <img src="tachometer/preview.jpg" width="200"> | [**tachometer**](tachometer/) | A 0–8000 rpm tach with a spun-metal dial and an engraved logo. The needle blips to 6000, 7000 and 8000 and glides back to idle. Seamless 10 s loop. |
 | <img src="umbrella/preview.jpg" width="200"> | [**umbrella**](umbrella/) | A neon umbrella on dark leather: rain builds into a lightning storm, neon drips fall from the scallops, then it eases off. Seamless 15 s loop. |
 | <img src="coin/preview.jpg" width="200"> | [**coin**](coin/) | A polished gold proof coin turning between the Vusi Dot logo and the Ploutos temple: relief maps made from the artwork, lit per pixel as mirror and frosted gold. Seamless 8 s loop. |
+| <img src="engine/preview.jpg" width="200"> | [**engine**](engine/) | A jet engine head-on: polished cowl, twelve pale swept blades and LED segments in the intake that glow navy at rest and red at full speed. It spools up, holds and winds down to a stop. Seamless 16 s loop. |
 | <img src="snowtree/preview.jpg" width="200"> | [**snowtree**](snowtree/) | A Christmas tree made of snowflake crystals with LED-coloured ornaments. It winds up to 2.6 rev/s and bursts into a flurry of snowflakes, lighting up the sky, then drops back to a gentle spin. 15 s loop. |
+
+Each project folder also has a **`cover.png`**: a 1080 × 1080 still from the animation, for use as a
+cover or thumbnail.
 
 ## How the projects are built
 
-The watch, radar, tachometer, umbrella, coin and snowflake tree follow the same pattern (the visualizer is a single Python script that also
+The watch, radar, tachometer, umbrella, coin, jet engine and snowflake tree follow the same pattern (the visualizer is a single Python script that also
 generates its audio):
 
 - **`*_spec.js`: the model.** Every dimension, colour and timing lives in one file, shared by both renderers.

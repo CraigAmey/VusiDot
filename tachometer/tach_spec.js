@@ -18,6 +18,10 @@
 // rev                  [time, rpm] keyframes; the needle eases between them and stops momentarily at each
 //                      one, unless a third value gives its speed there in rpm/s (it then passes through).
 //                      Keep |speed| x segment time <= 3 x rpm change, or the needle overshoots.
+// innerRim             edge-light: as if a lamp hidden behind the face lights the dial from its rim. Brightest
+//                      (alpha) at rOuter, fading evenly to nothing at rInner, partway along the major tick marks.
+//                      power > 1 makes the fade fall away faster from the edge.
+// printed              ATLAS / x1000 / RPM are printed on the face with only a faint glow, shaded top -> bottom as if lit from above
 const SPEC = {
   "duration": 10,
   "maxRpm": 8000, "startDeg": -130, "endDeg": 130,
@@ -25,6 +29,7 @@ const SPEC = {
               "blue": [40, 140, 255], "red": [255, 40, 40], "label": [45, 115, 230], "white": [240, 244, 255],
               "rimGlow": [30, 90, 255] },
   "dial": { "r": 445, "rimWidth": 14 },
+  "innerRim": { "rOuter": 445, "rInner": 388, "color": [215, 228, 255], "alpha": 0.32, "power": 1.6 },
   "face": { "center": [22, 36, 72], "edge": [6, 10, 24], "seed": 5, "brushPerUnit": 0.6, "supersample": 3,
             "brush": 0.15, "fineBrush": 0.07, "sheen": [70, 110, 190], "sheenAmount": 0.22,
             "sheenPower": 3, "lightDeg": -40 },
@@ -43,6 +48,7 @@ const SPEC = {
             "shadowAlpha": 0.8, "highlight": [120, 170, 255], "highlightAlpha": 0.5,
             "bar":  { "x1": -0.175, "y1": -0.154, "x2": -0.036, "y2": 0.175, "width": 0.19 },
             "ring": { "cx": 0.2, "cy": -0.179, "r": 0.074, "width": 0.045 } },
+  "printed": { "top": [105, 160, 245], "bottom": [28, 62, 150], "glow": 6, "glowAlpha": 0.45 },
   "units": { "small": "x1000", "smallY": 300, "smallSize": 30, "big": "RPM", "bigY": 360, "bigSize": 52 },
   "glow": { "blurNear": 3, "blurFar": 12, "amount": 0.55, "needleAmount": 1.0 },
   "rev": [[0, 1500], [1.0, 1500], [1.35, 6000], [2.1, 2500], [2.45, 7000], [3.2, 2500],

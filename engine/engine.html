@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Jet engine – preview</title>
+<style>
+  body { margin: 0; background: #151515; color: #ccc; font: 14px system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+  canvas { width: 480px; height: 480px; background: #000; }
+  .controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .val { display: inline-block; width: 3.2em; font-variant-numeric: tabular-nums; }
+  #debug { font-family: ui-monospace, Menlo, monospace; white-space: pre; color: #9c9; min-height: 1.5em; }
+</style>
+<!-- The shared model of the engine (also read by the Python renderer). -->
+<script src="engine_spec.js"></script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div class="controls">
+  <button id="play">Pause</button>
+  <input type="range" id="scrub" min="0" step="0.005" value="0" style="width:300px">
+  <span class="val" id="tlabel">0.00 s</span>
+  <label><input type="checkbox" id="blur" checked> Motion blur</label>
+  <label>Preview <select id="size"><option>480</option><option>720</option><option>1080</option></select></label>
+</div>
+<div id="debug"></div>
+
+<script>
+"use strict";
+/* Browser preview of the jet engine in engine_spec.js. World units: 1000 x 1000 centred on (0,0), y down;
+   angles clockwise from 12 o'clock. 3D lighting maths uses x right, y UP, z towards the viewer. */
+const DEG = Math.PI / 180;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, f) => a + (b - a) * f;
+const rgba = (c, a = 1) => `rgba(${c.map(v => Math.round(clamp(v, 0, 255))).join(",")},${clamp(a)})`;
+const pt = (deg, r) => [Math.sin(deg * DEG) * r, -Math.cos(deg * DEG) * r];
+const norm3 = v => { const l = Math.hypot(...v); return v.map(x => x / l); };
+const L = norm3(SPEC.light), HV = norm3([L[0], L[1], L[2] + 1]);
+const LIGHT_DEG = Math.atan2(L[0], L[1]) / DEG;          // where the light is, as a clock angle
+
+/* =====================================================================
+   STATIC – background, the cowl (lit per pixel as a rounded metal ring), the LED groove and the intake.
+   ===================================================================== */
+function makeBase() {
+  const c = document.createElement("canvas"); c.width = c.height = N;
+  const g = c.getContext("2d"), img = g.createImageData(N, N), d = img.data, C = SPEC.cowl;
+  const rm = (C.rIn + C.rOut) / 2, hw = (C.rOut - C.rIn) / 2, px = 1000 / N;
+  for (let py = 0; py < N; py++) for (let qx = 0; qx < N; qx++) {
+    const x = (qx + 0.5 - N / 2) * px, y = (py + 0.5 - N / 2) * px, r = Math.hypot(x, y), o = (py * N + qx) * 4;
+    d[o + 3] = 255;
+    const a = clamp((hw - Math.abs(r - rm)) / px + 0.5);              // anti-aliased ring edges
+    if (a <= 0) continue;
+    const s = clamp((r - rm) / hw, -1, 1), sz = Math.sqrt(1 - s * s);
+    const nx = s * x / r, ny = -s * y / r, nz = sz;                    // the ring's surface direction
+    const diff = Math.max(0, nx * L[0] + ny * L[1] + nz * L[2]);
+    const spec = Math.pow(Math.max(0, nx * HV[0] + ny * HV[1] + nz * HV[2]), C.shininess);
+    const env = 0.5 + 0.5 * ny;                                        // brighter where it faces up (the sky)
+    for (let ch = 0; ch < 3; ch++)
+      d[o + ch] = a * (C.color[ch] * (C.ambient + C.diffuse * diff + 0.35 * env) + C.spec[ch] * spec * C.specular);
+  }
+  g.putImageData(img, 0, 0);
+  g.setTransform(N / 1000, 0, 0, N / 1000, N / 2, N / 2);
+  const Lg = SPEC.leds, I = SPEC.intake;
+  // LED groove: a dark channel just inside the cowl
+  g.fillStyle = "#07090e"; g.beginPath(); g.arc(0, 0, Lg.groove[1], 0, 2 * Math.PI); g.fill();
+  // intake: what you see between the blades
+  const ig = g.createRadialGradient(0, 0, 0, 0, 0, Lg.groove[0]);
+  ig.addColorStop(0, rgba(I.inner)); ig.addColorStop(1, rgba(I.outer));
+  g.fillStyle = ig; g.beginPath(); g.arc(0, 0, Lg.groove[0], 0, 2 * Math.PI); g.fill();
+  g.strokeStyle = "rgba(150,170,210,0.25)"; g.lineWidth = 2;
+  g.beginPath(); g.arc(0, 0, Lg.groove[0], 0, 2 * Math.PI); g.stroke();
+  return c;
+}
+
+/* =====================================================================
+   ROTOR – the fan blades and spinner at angle `rot`.
+   ===================================================================== */
+function bladeOutline(a) {          // leading edge root->tip, the tip (an arc on the casing), trailing edge tip->root
+  const F = SPEC.fan, n = 24, le = [], te = [], tip = [];
+  for (let i = 0; i <= n; i++) {
+    const u = i / n, r = lerp(F.rRoot, F.rTip, u);
+    const c = a + F.sweepDeg * Math.pow(u, F.sweepPower), w = lerp(F.rootWidthDeg, F.tipWidthDeg, u) / 2;
+    le.push(pt(c + w, r)); te.push(pt(c - w, r));                   // fan turns clockwise: + side leads
+  }
+  const ct = a + F.sweepDeg, wt = F.tipWidthDeg / 2;
+  for (let j = 1; j < 8; j++) tip.push(pt(ct + wt - j / 8 * 2 * wt, F.rTip));
+  return { le, te, tip };
+}
+function drawRotor(g, rot) {
+  const F = SPEC.fan, Sh = F.shading, step = 360 / F.blades;
+  for (let k = 0; k < F.blades; k++) {
+    const a = rot + k * step, { le, te, tip } = bladeOutline(a), mid = Math.floor(le.length / 2);
+    const mdeg = a + F.sweepDeg * Math.pow(0.5, F.sweepPower);
+    const facing = 1 + Sh.facing * Math.cos((mdeg - LIGHT_DEG) * DEG);   // blades towards the light are brighter
+    const grad = g.createLinearGradient(...le[mid], ...te[mid]);         // light leading edge -> dark trailing edge
+    grad.addColorStop(0, rgba(F.color.map(v => v * Sh.leading * facing)));
+    grad.addColorStop(1, rgba(F.color.map(v => v * Sh.trailing * facing)));
+    g.beginPath(); le.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y));
+    tip.forEach(p => g.lineTo(...p));
+    for (let i = te.length - 1; i >= 0; i--) g.lineTo(...te[i]);
+    g.closePath(); g.fillStyle = grad; g.fill();
+    if (SPEC.ring) {                   // ring painted on the blades only (clipped to this blade)
+      const R = SPEC.ring;
+      g.save(); g.clip();
+      g.strokeStyle = rgba(R.color, R.alpha); g.lineWidth = R.width;
+      g.beginPath(); g.arc(0, 0, R.r, 0, 2 * Math.PI); g.stroke();
+      g.restore();
+    }
+    g.strokeStyle = rgba(F.edge, 0.55 * facing); g.lineWidth = 2.2; g.lineJoin = "round";
+    g.beginPath(); le.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.stroke();
+  }
+  drawSpinner(g, rot);
+}
+function drawSpinner(g, rot) {
+  const S = SPEC.spinner;
+  g.fillStyle = rgba(S.color); g.beginPath(); g.arc(0, 0, S.r, 0, 2 * Math.PI); g.fill();
+  // painted spiral (turns with the fan)
+  g.strokeStyle = rgba(S.spiral, 0.9); g.lineWidth = S.spiralWidth; g.lineCap = "round";
+  g.beginPath();
+  for (let i = 0; i <= 40; i++) {
+    const u = i / 40, r = lerp(S.targetR + 6, S.r * 0.93, u), [x, y] = pt(rot + S.spiralTurns * 360 * u, r);
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  }
+  g.stroke();
+  // dome shading over everything on the spinner: highlight towards the light, dark rim
+  const [hx, hy] = pt(LIGHT_DEG, S.r * 0.45);
+  const dome = g.createRadialGradient(hx, hy, 0, 0, 0, S.r);
+  dome.addColorStop(0, rgba(S.highlight, 0.55)); dome.addColorStop(0.45, rgba(S.highlight, 0.05));
+  dome.addColorStop(0.8, "rgba(0,0,0,0.2)"); dome.addColorStop(1, "rgba(0,0,0,0.6)");
+  g.fillStyle = dome; g.beginPath(); g.arc(0, 0, S.r, 0, 2 * Math.PI); g.fill();
+  // centre target
+  g.fillStyle = "#1a1208"; g.beginPath(); g.arc(0, 0, S.targetR, 0, 2 * Math.PI); g.fill();
+  g.strokeStyle = "#e8a030"; g.lineWidth = 5; g.beginPath(); g.arc(0, 0, S.targetR * 0.62, 0, 2 * Math.PI); g.stroke();
+  g.fillStyle = "#f0c060"; g.beginPath(); g.arc(0, 0, S.targetR * 0.2, 0, 2 * Math.PI); g.fill();
+}
+
+/* =====================================================================
+   TIMELINE – fan speed from the keyframes (cubic Hermite), and the fan angle as its running total.
+   ===================================================================== */
+const TL = SPEC.timeline, ANGLE_DT = 0.001;
+function rawRevPerSec(t) {
+  const K = TL.keys;
+  if (t <= K[0][0]) return K[0][1];
+  for (let i = 1; i < K.length; i++) {
+    if (t > K[i][0]) continue;
+    const [t0, p0, v0 = 0] = K[i - 1], [t1, p1, v1 = 0] = K[i], T = t1 - t0, u = (t - t0) / T, u2 = u * u, u3 = u2 * u;
+    return (2 * u3 - 3 * u2 + 1) * p0 + (u3 - 2 * u2 + u) * T * v0 + (-2 * u3 + 3 * u2) * p1 + (u3 - u2) * T * v1;
+  }
+  return K[K.length - 1][1];
+}
+/* The spinner's spiral only matches up after whole turns, so scale the speed curve (by about 1%) to make one
+   loop a whole number of turns; then integrate it into an angle table. */
+const { SCALE, ANGLE } = (() => {
+  const n = Math.round(TL.duration / ANGLE_DT), a = new Float64Array(n + 1);
+  for (let i = 1; i <= n; i++) a[i] = a[i - 1] + 360 * ANGLE_DT * 0.5 * (rawRevPerSec((i - 1) * ANGLE_DT) + rawRevPerSec(i * ANGLE_DT));
+  const turns = a[n] / 360, scale = Math.max(1, Math.round(turns)) / turns;
+  for (let i = 0; i <= n; i++) a[i] *= scale;
+  return { SCALE: scale, ANGLE: a };
+})();
+const revPerSec = t => rawRevPerSec(t) * SCALE;
+function angleAt(t) {
+  const x = clamp(t / ANGLE_DT, 0, ANGLE.length - 1), i = Math.min(ANGLE.length - 2, Math.floor(x));
+  return ANGLE[i] + (ANGLE[i + 1] - ANGLE[i]) * (x - i);
+}
+
+/* LED colour for a speed fraction 0..1, through the listed colours. */
+function ledColor(f) {
+  const C = SPEC.leds.colors, x = clamp(f) * (C.length - 1), i = Math.min(C.length - 2, Math.floor(x));
+  return C[i].map((v, k) => lerp(v, C[i + 1][k], x - i));
+}
+
+/* ---------------- compositing ---------------- */
+const canvas = document.getElementById("stage"), ctx = canvas.getContext("2d");
+const rotorC = document.createElement("canvas"), subC = document.createElement("canvas");
+let N = 0, BASE = null;
+function resize(px) {
+  N = Math.round(px * (window.devicePixelRatio || 1));
+  for (const c of [canvas, rotorC, subC]) c.width = c.height = N;
+  canvas.style.width = canvas.style.height = px + "px";
+  BASE = makeBase();
+}
+/* Motion blur: average several copies of the rotor spread over the time the shutter is open. */
+function render(rot, rps, blur) {
+  const M = SPEC.motionBlur, k = N / 1000, rg = rotorC.getContext("2d");
+  const span = blur ? M.shutter * 360 * rps / 60 : 0;                   // degrees turned while the shutter is open
+  const K = Math.max(1, Math.min(M.maxSubframes, Math.ceil(span / M.degPerSubframe)));
+  rg.setTransform(1, 0, 0, 1, 0, 0); rg.clearRect(0, 0, N, N);
+  rg.globalCompositeOperation = "lighter"; rg.globalAlpha = 1 / K;
+  const sg = subC.getContext("2d");
+  for (let i = 0; i < K; i++) {                                          // each copy drawn opaque, then added at 1/K
+    sg.setTransform(1, 0, 0, 1, 0, 0); sg.clearRect(0, 0, N, N); sg.setTransform(k, 0, 0, k, N / 2, N / 2);
+    drawRotor(sg, rot - span * (K === 1 ? 0 : i / (K - 1) - 0.5));
+    rg.drawImage(subC, 0, 0);
+  }
+  rg.globalAlpha = 1; rg.globalCompositeOperation = "source-over";
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(BASE, 0, 0); ctx.drawImage(rotorC, 0, 0);
+  // LEDs, glowing in the speed colour
+  const Lg = SPEC.leds, col = ledColor(rps / SPEC.speed.maxRevPerSec);
+  ctx.setTransform(k, 0, 0, k, N / 2, N / 2);
+  const seg = i => {                     // one light: an arc segment, so it follows the curve of the cowl
+    const c = i * 360 / Lg.count, a0 = (c - Lg.widthDeg / 2 - 90) * DEG, a1 = (c + Lg.widthDeg / 2 - 90) * DEG;
+    ctx.beginPath(); ctx.arc(0, 0, Lg.rOut, a0, a1); ctx.arc(0, 0, Lg.rIn, a1, a0, true); ctx.closePath();
+  };
+  ctx.shadowColor = rgba(col); ctx.shadowBlur = Lg.glow * k; ctx.fillStyle = rgba(col.map(v => v + (255 - v) * 0.25));
+  for (let i = 0; i < Lg.count; i++) { seg(i); ctx.fill(); }
+  ctx.shadowBlur = 0; ctx.strokeStyle = rgba(Lg.borderColor); ctx.lineWidth = Lg.border; ctx.lineJoin = "round";
+  for (let i = 0; i < Lg.count; i++) { seg(i); ctx.stroke(); }          // dark border round each light
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  return K;
+}
+
+/* ---------------- playback / UI ---------------- */
+const $ = id => document.getElementById(id);
+let playing = true, t = 0, last = performance.now();
+$("scrub").max = TL.duration;
+resize(480);
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (playing) t = (t + dt) % TL.duration;
+  const rps = revPerSec(t), K = render(angleAt(t), rps, $("blur").checked);
+  $("scrub").value = t; $("tlabel").textContent = t.toFixed(2) + " s";
+  $("debug").textContent = `${rps.toFixed(2)} rev/s   ${(360 * rps / 60).toFixed(1)}° per frame at 60 fps (blade spacing ${360 / SPEC.fan.blades}°)   blur copies ${K}\n` +
+                           `speed curve scaled by ${SCALE.toFixed(4)} so the loop is ${Math.round(ANGLE[ANGLE.length - 1] / 360)} whole turns`;
+  requestAnimationFrame(tick);
+}
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; };
+$("scrub").oninput = e => { t = +e.target.value; playing = false; $("play").textContent = "Play"; };
+$("size").onchange = e => resize(+e.target.value);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

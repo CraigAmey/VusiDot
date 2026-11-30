@@ -16,6 +16,7 @@ pip install skia-python numpy        # ffmpeg must also be on the PATH
 python render_umbrella.py                          # 480x480 @ 60 fps -> umbrella_480.mp4
 python render_umbrella.py --size 1080              # 1080x1080
 python render_umbrella.py --frame 8.42 --debug     # the first lightning bolt, with levels printed on it
+python render_umbrella.py --frame 10.95 --size 1080 --cover   # cover.png: full bolt, wall flash held low
 ```
 
 ## How it works
