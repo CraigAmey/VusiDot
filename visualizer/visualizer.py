@@ -2,7 +2,7 @@
 Seamless-loop radial music visualizer - 1080x1080, 10 s (5 bars at 120 BPM).
 1. Synthesizes a loopable EDM clip: groove (bars 1-3) -> breakdown (bar 4) -> build (bar 5) -> back to the drop.
    Audio is rendered over two cycles and the second (steady-state) cycle is kept, so tails wrap around.
-2. Analyzes it into log-spaced frequency bands at 30 fps (circular padding).
+2. Analyzes it into log-spaced frequency bands, one analysis per video frame (circular padding).
 3. Renders radial glowing bars: lowest freq at -90 deg (left), highest at +90 deg (right), sweeping
    through the top, mirrored about the horizontal axis; blue -> green -> red from inner ring to edge.
    One warm-up pass runs first so smoothing/particle state at frame 0 matches the end of the loop.
@@ -10,7 +10,15 @@ Seamless-loop radial music visualizer - 1080x1080, 10 s (5 bars at 120 BPM).
 import numpy as np, subprocess, cv2, sys
 from scipy.signal import butter, sosfilt
 
-SR, DUR, FPS, W = 44100, 10.0, 30, 1080
+SR, DUR, W = 44100, 10.0, 1080
+FPS = 60
+OUT = 'radial_visualizer.mp4'
+for k_, a_ in enumerate(sys.argv):
+    if a_ == '--fps': FPS = int(sys.argv[k_ + 1])
+    if a_ == '--out': OUT = sys.argv[k_ + 1]
+# The motion was tuned at 30 fps. Everything that moves or decays "per frame" is scaled by S so it moves the
+# same amount per second at any frame rate: a step x becomes x*S, a per-frame factor f becomes f**S.
+S = 30 / FPS
 rng = np.random.default_rng(7)
 N = int(SR * DUR)
 N2 = 2 * N
@@ -153,7 +161,9 @@ lvl = np.clip((db + 55) / 55, 0, 1) ** 1.7
 lvl = cv2.GaussianBlur(lvl.astype(np.float32), (3, 1), 0.7)   # slight smoothing across bands
 bass_e = np.log10(bass_e + 1e-9); bass_e = np.clip((bass_e - np.percentile(bass_e, 20)) /
                                                    (bass_e.max() - np.percentile(bass_e, 20)), 0, 1)
-onset = np.maximum(np.diff(bass_e, prepend=bass_e[-1]), 0)
+LAG = max(1, round(1 / S))                        # compare with the frame 1/30 s earlier, as at 30 fps
+onset = np.maximum(bass_e - np.roll(bass_e, LAG), 0)
+kick = (onset > 0.18) & ~(np.roll(onset, 1) > 0.18)   # one burst per kick: only the first frame over threshold
 
 # ------------------------------------------------------------------ render setup
 cx = cy = W / 2
@@ -204,13 +214,13 @@ def glow(img):
 P_pos = np.zeros((0, 2)); P_vel = np.zeros((0, 2)); P_life = np.zeros(0)
 shock = []   # (radius, strength)
 
-STILL = float(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] == '--still' else None
+STILL = float(sys.argv[sys.argv.index('--still') + 1]) if '--still' in sys.argv else None
 ff = None if STILL is not None else subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error',
                        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{W}', '-r', str(FPS), '-i', '-',
                        '-f', 's16le', '-ar', str(SR), '-ac', '2', '-i', 'track.raw',
                        '-c:v', 'libx264', '-preset', 'slow', '-crf', '16', '-pix_fmt', 'yuv420p',
                        '-c:a', 'aac', '-b:a', '256k', '-shortest', '-movflags', '+faststart',
-                       'radial_visualizer.mp4'], stdin=subprocess.PIPE)
+                       OUT], stdin=subprocess.PIPE)
 
 disp = np.zeros(NB); peak = np.zeros(NB); peak_v = np.zeros(NB)
 for it in range(2 * nfr):                     # pass 1 warms up state, pass 2 is recorded
@@ -218,28 +228,28 @@ for it in range(2 * nfr):                     # pass 1 warms up state, pass 2 is
     writing = it >= nfr
     tt = i / FPS
     target = lvl[i]
-    disp = np.where(target > disp, disp + (target - disp) * 0.75, disp * 0.86 + target * 0.14)
+    disp = np.where(target > disp, disp + (target - disp) * (1 - 0.25 ** S), disp * 0.86 ** S + target * (1 - 0.86 ** S))
     falling = disp < peak
-    peak_v = np.where(falling, peak_v + 0.0025, 0)
+    peak_v = np.where(falling, peak_v + 0.0025 * S * S, 0)
     peak = np.where(falling, peak - peak_v, disp)
 
     be = bass_e[i]
     # --- shockwave rings + sparks on kicks (seeded per frame so both passes match)
-    if onset[i] > 0.18:
+    if kick[i]:
         fr = np.random.default_rng(1000 + i)
         shock.append([R0, 1.0])
         k = 70
         ang = fr.random(k) * 2 * np.pi
-        spd = fr.random(k) * 9 + 5
+        spd = (fr.random(k) * 9 + 5) * S
         P_pos = np.vstack([P_pos, np.stack([cx + R0 * np.cos(ang), cy + R0 * np.sin(ang)], 1)])
         P_vel = np.vstack([P_vel, np.stack([np.cos(ang) * spd, np.sin(ang) * spd], 1)])
         P_life = np.concatenate([P_life, np.ones(k)])
     shock_draw = [(s_[0], s_[1]) for s_ in shock]
     for s_ in shock:
-        s_[0] += 22; s_[1] *= 0.86
+        s_[0] += 22 * S; s_[1] *= 0.86 ** S
     shock = [s_ for s_ in shock if s_[0] < R + 40 and s_[1] > 0.05]
     P_draw = (P_pos.copy(), P_life.copy())
-    P_pos += P_vel; P_vel *= 0.975; P_life *= 0.95
+    P_pos += P_vel; P_vel *= 0.975 ** S; P_life *= 0.95 ** S
     keep = (P_life > 0.06) & (np.hypot(P_pos[:, 0] - cx, P_pos[:, 1] - cy) < R + 30)
     P_pos, P_vel, P_life = P_pos[keep], P_vel[keep], P_life[keep]
     if not writing:
@@ -311,6 +321,6 @@ for it in range(2 * nfr):                     # pass 1 warms up state, pass 2 is
     if STILL is not None and i == int(STILL * FPS):
         cv2.imwrite('still_badge.png', cv2.cvtColor(out, cv2.COLOR_RGB2BGR)); sys.exit(0)
     if ff: ff.stdin.write(out.tobytes())
-    if i % 60 == 0: print(it, file=sys.stderr, flush=True)
+    if i % FPS == 0: print(it, file=sys.stderr, flush=True)
 ff.stdin.close(); ff.wait()
 print('done')

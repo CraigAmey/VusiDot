@@ -1,6 +1,6 @@
 # Radial music visualizer
 
-A 10-second seamless-loop music visualizer, 1080 × 1080 at 30 fps, **with its own soundtrack**: the code
+A 10-second seamless-loop music visualizer, 1080 × 1080 at 60 fps (plus a 480 version for the badge), **with its own soundtrack**: the code
 synthesises an EDM clip, analyses it, and draws glowing radial frequency bars around a carbon-fibre
 medallion engraved with a treble clef.
 
@@ -15,8 +15,10 @@ medallion engraved with a treble clef.
 
 ```
 pip install numpy scipy opencv-python pillow     # plus ffmpeg on the PATH
-python visualizer.py                 # -> radial_visualizer.mp4 (video + audio), plus track.raw (the raw audio)
-python visualizer.py --still 4.6     # -> still_badge.png, the frame at 4.6 s
+python visualizer.py                 # -> radial_visualizer.mp4 (1080, 60 fps, video + audio), plus track.raw (the raw audio)
+python visualizer.py --out visualizer_1080.mp4 --fps 30    # choose the output name and frame rate
+python visualizer.py --still 4.6     # -> still_badge.png, the frame at 4.6 s (the cover)
+ffmpeg -i visualizer_1080.mp4 -vf scale=480:480:flags=lanczos -c:a copy visualizer_480.mp4   # the badge size
 python badge.py                      # -> badge_test.png, the medallion on its own
 ```
 
@@ -28,7 +30,7 @@ Run it from any folder; output files are written to the current folder.
    filters (scipy's Butterworth filters), five bars at 120 BPM: groove, breakdown, build, back to the drop.
    For a seamless loop the audio is rendered over **two** cycles and the second is kept, so reverb and
    filter tails from the end of the loop wrap round into its start.
-2. **Analysis.** The audio is cut into log-spaced frequency bands at 30 fps (with circular padding at the
+2. **Analysis.** The audio is cut into log-spaced frequency bands once per video frame (with circular padding at the
    loop point), plus a bass-energy track that drives the kick effects.
 3. **Rendering.** Bars radiate from the medallion: lowest frequencies at the left, highest at the right,
    sweeping over the top and mirrored below, coloured blue → green → red from the inner ring outward.

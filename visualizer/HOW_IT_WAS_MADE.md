@@ -42,3 +42,13 @@ and an engraved treble clef whose walls are lit or shaded depending on which way
 - The two-cycle render: the simplest possible fix for loop tails.
 - `make_badge()` in `badge.py`: physically inspired shading using an environment map and surface normals.
 - Diff the two versions to see what it took to turn a clip into a loop.
+
+## Later: 60 fps
+
+The original rendered at 30 fps, and its motion was tuned frame by frame: bars rising 75% of the way to their
+target each frame, shockwaves growing 22 pixels a frame, sparks slowing by 2.5% a frame. Simply doubling the
+frame rate would have made everything move twice as fast. So every per-frame step became a per-second rate:
+a step of x per frame becomes x × (30 / fps), and a per-frame factor f becomes f ^ (30 / fps). Kick detection
+compares with the frame 1/30 s earlier, as before, and fires once per kick. At 60 fps the motion matches the
+original; any frame rate can be chosen with `--fps`.
+
